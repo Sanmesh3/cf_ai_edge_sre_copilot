@@ -1,0 +1,135 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { allow, clientIp, ProbeLimitError, RULES } from "../src/server/ratelimit";
+import { LIMITS } from "../src/shared/types";
+import { limiterNamespace, memoryStorage, newLimiter } from "./helpers";
+
+const T0 = 1_700_000_000_000;
+const at = (ms: number) => vi.setSystemTime(T0 + ms);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  at(0);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("RateLimiter Durable Object", () => {
+  it("allows exactly the limit, then says when to retry", async () => {
+    const limiter = newLimiter();
+    for (let i = 0; i < 15; i++) {
+      at(i * 1000);
+      expect((await limiter.hit(15, 60)).ok).toBe(true);
+    }
+    at(15_000);
+    // The first hit (t=0) leaves the window at t=60s.
+    expect(await limiter.hit(15, 60)).toEqual({ ok: false, retryAfterSeconds: 45 });
+  });
+
+  it("lets a client back in once its old hits age out", async () => {
+    const limiter = newLimiter();
+    for (let i = 0; i < 3; i++) await limiter.hit(3, 60);
+    expect((await limiter.hit(3, 60)).ok).toBe(false);
+    at(60_000);
+    expect((await limiter.hit(3, 60)).ok).toBe(true);
+  });
+
+  it("keeps its count across a restart, because the hits are in storage", async () => {
+    const store = memoryStorage();
+    const first = newLimiter(store);
+    for (let i = 0; i < 10; i++) await first.hit(15, 60);
+
+    const restarted = newLimiter(store); // same storage, empty memory
+    const results = [];
+    for (let i = 0; i < 6; i++) results.push((await restarted.hit(15, 60)).ok);
+    expect(results).toEqual([true, true, true, true, true, false]);
+  });
+
+  it("doesn't store rejected attempts", async () => {
+    const store = memoryStorage();
+    const limiter = newLimiter(store);
+    for (let i = 0; i < 7; i++) await limiter.hit(2, 60);
+    expect(store.data.get("hits")).toHaveLength(2);
+  });
+
+  it("sets an alarm for when every hit has expired, which clears storage", async () => {
+    const store = memoryStorage();
+    const limiter = newLimiter(store);
+    await limiter.hit(2, 60);
+    expect(store.alarm()).toBe(T0 + 60_000);
+    at(10_000);
+    await limiter.hit(2, 60);
+    expect(store.alarm()).toBe(T0 + 70_000);
+
+    at(70_000);
+    await limiter.alarm();
+    expect(store.data.size).toBe(0);
+    expect((await limiter.hit(2, 60)).ok).toBe(true);
+  });
+});
+
+describe("allow", () => {
+  it("counts each rule and key separately", async () => {
+    const { ns, objects } = limiterNamespace();
+    const env = { RATE_LIMITER: ns } as Env;
+    for (let i = 0; i < LIMITS.investigationsPerMinute; i++) {
+      expect((await allow(env, "investigation", "ip:198.51.100.1")).ok).toBe(true);
+    }
+    expect((await allow(env, "investigation", "ip:198.51.100.1")).ok).toBe(false);
+    expect((await allow(env, "investigation", "ip:198.51.100.2")).ok).toBe(true);
+    expect((await allow(env, "ai", "ip:198.51.100.1")).ok).toBe(true);
+    expect([...objects.keys()]).toEqual([
+      "investigation:ip:198.51.100.1",
+      "investigation:ip:198.51.100.2",
+      "ai:ip:198.51.100.1"
+    ]);
+  });
+
+  it("applies each rule's own limit", async () => {
+    const env = { RATE_LIMITER: limiterNamespace().ns } as Env;
+    for (const [rule, { limit }] of Object.entries(RULES) as [keyof typeof RULES, { limit: number }][]) {
+      const oks = [];
+      for (let i = 0; i <= limit; i++) oks.push((await allow(env, rule, "k")).ok);
+      expect(oks.filter(Boolean)).toHaveLength(limit);
+      expect(oks.at(-1)).toBe(false);
+    }
+  });
+
+  it("lets the request through if the limiter itself fails", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const broken = {
+      idFromName: () => ({}),
+      get: () => ({
+        hit: async () => {
+          throw new Error("Durable Object reset");
+        }
+      })
+    } as unknown as Env["RATE_LIMITER"];
+    expect(await allow({ RATE_LIMITER: broken } as Env, "host", "example.com")).toEqual({
+      ok: true,
+      retryAfterSeconds: 0
+    });
+    expect(error).toHaveBeenCalledOnce();
+  });
+});
+
+describe("clientIp", () => {
+  it("reads the visitor's IP from cf-connecting-ip", () => {
+    const req = new Request("https://app.example/", { headers: { "cf-connecting-ip": "2001:db8::1" } });
+    expect(clientIp(req)).toBe("2001:db8::1");
+  });
+  it("falls back to one shared key in local dev", () => {
+    expect(clientIp(new Request("https://app.example/"))).toBe("local");
+    expect(clientIp(undefined)).toBe("local");
+  });
+});
+
+describe("ProbeLimitError", () => {
+  it("says which host, why, and when to retry", () => {
+    const err = new ProbeLimitError("google.com", 12);
+    expect(err.message).toContain(`${LIMITS.probesPerHostPerMinute} checks to google.com`);
+    expect(err.message).toContain("Try again in 12 s");
+    expect(err.host).toBe("google.com");
+  });
+});

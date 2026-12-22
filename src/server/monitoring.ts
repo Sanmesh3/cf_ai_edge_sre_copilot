@@ -1,11 +1,14 @@
-// Pure rules: one HTTP check into a monitor status, a backoff delay and a
-// one-line verdict for the LLM, plus the rate limiter's sliding window.
-// No I/O, so they are easy to unit test.
+// Pure rules: one HTTP check into a monitor status, the monitor's next state,
+// a backoff delay and a one-line verdict for the LLM, plus the rate limiter's
+// sliding window and the short-lived check cache. No I/O, so they are easy to
+// unit test. The agent and the RateLimiter Durable Object only wire them up.
 
-import type { MonitorStatus } from "../shared/types";
+import { LIMITS, type Monitor, type MonitorStatus } from "../shared/types";
 import type { HttpCheckResult } from "./diagnostics";
 
 export const SLOW_MS = 2000;
+/** Lets a monitor run when the minute alarm fires slightly early. */
+export const DUE_TOLERANCE_MS = 15_000;
 
 export function classify(r: HttpCheckResult): MonitorStatus {
   // A rate-limited probe proves the host is up but tells us nothing else,
@@ -23,6 +26,94 @@ export function classify(r: HttpCheckResult): MonitorStatus {
 export function backoffMs(intervalMinutes: number, streak: number, retryAfterSeconds: number | null): number {
   const doubled = intervalMinutes * 60_000 * 2 ** Math.min(Math.max(streak, 1), 6);
   return Math.min(60 * 60_000, Math.max((retryAfterSeconds ?? 0) * 1000, doubled));
+}
+
+/** Whether a monitor should be checked on this round of the minute alarm. */
+export function isDue(m: Monitor, now: number): boolean {
+  const intervalPassed =
+    m.lastCheckedAt === null || now - m.lastCheckedAt >= m.intervalMinutes * 60_000 - DUE_TOLERANCE_MS;
+  // Hosts that rate-limited us wait out their backoff first.
+  const backoffOver = !m.backoffUntil || now >= m.backoffUntil - DUE_TOLERANCE_MS;
+  return intervalPassed && backoffOver;
+}
+
+/** What the agent has to do after a check, beyond saving the new state. */
+export type MonitorEvent =
+  /** First rate-limited check in a row: warn once, then back off quietly. */
+  | { kind: "rate-limited"; waitMs: number }
+  /** Just reached the failure threshold: alert and investigate. */
+  | { kind: "down"; failures: number; reason: string }
+  /** Was past the failure threshold and now answers again. */
+  | { kind: "recovered" };
+
+/**
+ * A monitor's state after one check, and the event it triggers, if any.
+ * A rate-limited check leaves the failure count alone: it proves the host is
+ * up but measured nothing, so it is neither a failure nor a recovery.
+ */
+export function applyCheck(monitor: Monitor, r: HttpCheckResult): { monitor: Monitor; event: MonitorEvent | null } {
+  const status = classify(r);
+  const seen = {
+    lastCheckedAt: r.checkedAt,
+    lastStatus: status,
+    lastHttpStatus: r.status,
+    lastLatencyMs: r.latencyMs,
+    lastColo: r.colo
+  };
+
+  if (status === "limited") {
+    const streak = (monitor.limitedStreak ?? 0) + 1;
+    const waitMs = backoffMs(monitor.intervalMinutes, streak, r.retryAfterSeconds);
+    return {
+      monitor: { ...monitor, ...seen, lastError: null, limitedStreak: streak, backoffUntil: r.checkedAt + waitMs },
+      event: streak === 1 ? { kind: "rate-limited", waitMs } : null
+    };
+  }
+
+  const failures = status === "down" ? monitor.consecutiveFailures + 1 : 0;
+  const wasDown = monitor.consecutiveFailures >= LIMITS.failuresBeforeIncident;
+  const next: Monitor = {
+    ...monitor,
+    ...seen,
+    lastError: r.error ?? null,
+    consecutiveFailures: failures,
+    limitedStreak: 0,
+    backoffUntil: null
+  };
+  if (failures === LIMITS.failuresBeforeIncident) {
+    return { monitor: next, event: { kind: "down", failures, reason: r.error ?? `HTTP ${r.status}` } };
+  }
+  if (wasDown && status !== "down") return { monitor: next, event: { kind: "recovered" } };
+  return { monitor: next, event: null };
+}
+
+/**
+ * Recent HTTP check results by URL. Chat reuses a result from the last few
+ * seconds when the model asks for the same URL twice, instead of probing the
+ * site again. Holds at most `maxSize` URLs, dropping the oldest first.
+ */
+export class RecentResults<T extends { checkedAt: number }> {
+  #items = new Map<string, T>();
+
+  constructor(
+    private readonly maxAgeMs: number,
+    private readonly maxSize: number
+  ) {}
+
+  get(key: string, now: number): T | undefined {
+    const item = this.#items.get(key);
+    return item && now - item.checkedAt < this.maxAgeMs ? item : undefined;
+  }
+
+  set(key: string, value: T) {
+    this.#items.delete(key); // re-insert so it counts as the newest
+    this.#items.set(key, value);
+    if (this.#items.size > this.maxSize) this.#items.delete(this.#items.keys().next().value!);
+  }
+
+  get size() {
+    return this.#items.size;
+  }
 }
 
 /** A plain verdict for the chat model, so it can't read "HTTP 429" as "down". */

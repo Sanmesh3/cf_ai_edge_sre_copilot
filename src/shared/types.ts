@@ -90,7 +90,7 @@ export const LIMITS = {
   checkCacheSeconds: 15,
   /** Voice recordings are capped client-side at 30 s; this is the server-side guard. */
   maxAudioBytes: 2_000_000,
-  // These mirror the rate limiting bindings in wrangler.jsonc, for user-facing messages.
+  // Per-minute rate limits, enforced exactly by the RateLimiter Durable Object (ratelimit.ts).
   probesPerHostPerMinute: 30,
   aiCallsPerMinute: 15,
   investigationsPerMinute: 5

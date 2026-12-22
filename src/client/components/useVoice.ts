@@ -7,31 +7,9 @@
 // exist in Firefox. MediaRecorder works in every current browser.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { micError, pickMimeType, rms, SPEECH_RMS, stopReason } from "./voice";
 
 export type VoiceState = "idle" | "recording" | "transcribing";
-
-const MAX_MS = 30_000; // hard cap on a recording
-const SILENCE_MS = 1_500; // stop this long after speech ends
-const NO_SPEECH_MS = 8_000; // give up if nobody speaks
-const SPEECH_RMS = 0.015; // loudness that counts as speech
-
-const MIME_TYPES = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
-
-function pickMimeType(): string | undefined {
-  return MIME_TYPES.find((t) => MediaRecorder.isTypeSupported(t));
-}
-
-function micError(err: unknown): string {
-  const name = err instanceof DOMException ? err.name : "";
-  if (name === "NotAllowedError" || name === "SecurityError") {
-    return "Microphone access is blocked. Allow it from the icon in the address bar. On a Mac, also check System Settings › Privacy & Security › Microphone for your browser.";
-  }
-  if (name === "NotFoundError" || name === "OverconstrainedError") return "No microphone was found.";
-  if (name === "NotReadableError" || name === "AbortError") {
-    return "The microphone is in use by another app, or the operating system blocked it.";
-  }
-  return `Couldn't start the microphone${err instanceof Error ? `: ${err.message}` : "."}`;
-}
 
 export function useVoice(onText: (text: string) => void) {
   const [state, setState] = useState<VoiceState>("idle");
@@ -60,7 +38,7 @@ export function useVoice(onText: (text: string) => void) {
       return;
     }
 
-    const mimeType = pickMimeType();
+    const mimeType = pickMimeType((t) => MediaRecorder.isTypeSupported(t));
     const recorder = new MediaRecorder(stream, {
       ...(mimeType ? { mimeType } : {}),
       audioBitsPerSecond: 32_000
@@ -79,18 +57,12 @@ export function useVoice(onText: (text: string) => void) {
     let lastSpeechAt = 0;
     const timer = window.setInterval(() => {
       analyser.getFloatTimeDomainData(samples);
-      let sum = 0;
-      for (const v of samples) sum += v * v;
       const now = Date.now();
-      if (Math.sqrt(sum / samples.length) > SPEECH_RMS) {
+      if (rms(samples) > SPEECH_RMS) {
         heardSpeech = true;
         lastSpeechAt = now;
       }
-      const done =
-        now - startedAt > MAX_MS ||
-        (heardSpeech && now - lastSpeechAt > SILENCE_MS) ||
-        (!heardSpeech && now - startedAt > NO_SPEECH_MS);
-      if (done) finish();
+      if (stopReason({ now, startedAt, heardSpeech, lastSpeechAt })) finish();
     }, 100);
 
     function finish() {

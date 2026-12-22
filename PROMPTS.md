@@ -135,3 +135,23 @@ The README now has a header with the app icon, badges and a live demo button. It
 Claude didn't use my microphone to test this. It generated spoken questions with macOS `say` and checked them three ways: posted straight to the live `/api/transcribe` (transcribed word for word), fed to the real mic button locally by swapping `getUserMedia` for a stream that played the clip (the hook stopped on its own, Whisper transcribed "Is cloudflare.com up?", and the question was sent), and with a simulated "permission denied" error to check the message.
 
 **Checked live after deploying:** "Is google.com up?" now answers "google.com is reachable but rate-limited the probe." A google.com monitor showed `limited` with "Next check in 10 min." An investigation finished as SEV3 rate-limited after one probe, and its report says this is not an outage. There are 54 unit tests now, up from 38, including Retry-After parsing, 429 and challenge detection, backoff, the sliding window, and triage of all-limited and partly limited probes.
+
+### Prompt 11
+
+> Test with my microphone. Did you add tests to the code, wherever necessary?
+
+**Tested with the real microphone.** Claude opened the live app in my Chrome, where the site already had mic permission, clicked the mic button, and played questions through the MacBook speakers with macOS `say`, so the built-in microphone picked them up. "Is cloudflare.com up right now?", "Is google.com up?" and "Watch cloudflare.com every five minutes." were each transcribed word for word, sent on their own, and answered: cloudflare.com is up, google.com is "reachable but rate-limited the probe", and a new monitor for cloudflare.com.
+
+Two early attempts ended with "Didn't hear anything." Claude logged the app's own audio levels and timings to find out why. The mic and the speech detector were fine: room noise measured about 0.002, speech peaked around 0.3, and the threshold is 0.015. The misses came from the test setup: the gap between clicking the mic and starting `say` was sometimes longer than the 8 seconds the app waits for speech. With the speech scheduled 3 seconds after the click, every run worked.
+
+**Tests.** Not everywhere they were needed. The pure rules had tests, but the code that applied them didn't: the monitor state changes in the agent, the rate limiter Durable Object, the `/api/transcribe` endpoint, the `http_check` tool's output, and the voice hook's stop rules. Claude moved that logic into small modules (`applyCheck` and `isDue` in `monitoring.ts`, `transcribe.ts`, `client/components/voice.ts`), so the agent and the hook only wire it up, and added tests for:
+
+- monitor state: a 429 never counts as a failure or a recovery, warns once, and doubles the backoff each time; the second failure in a row opens an incident, once
+- the real `RateLimiter` class over in-memory storage: exact limits, counts that survive a restart, rejected attempts not stored, the alarm clearing state, separate counts per rule and key, and letting requests through if the limiter fails
+- `/api/transcribe`: POST only, other sites' pages refused, empty and oversized clips rejected, two-letter language codes only, the 16th request a minute from one visitor refused (chat shares that budget), Whisper errors returned as a 502, and base64 for clips over 32 KB
+- `http_check`: the verdict comes first, a 429 is flagged as rate limiting, fields that don't apply are left out, and a reused result isn't recorded twice
+- voice: when recording stops, loudness, the audio format for each browser, and each microphone error message
+
+There are 106 tests now, up from 54. To check they catch real bugs, Claude broke the code on purpose in five places (a 429 handled like any other status, the origin check removed, the limiter failing closed, hits not saved to storage, no stop after a pause), and the suite failed every time. The Workflow's probe loop and the Durable Object wiring only run inside Cloudflare's runtime, so they were checked live instead: after redeploying, a google.com monitor showed `limited` with "Next check in 10 min", and "Check now" moved that to 20 minutes without a second warning.
+
+While splitting out the voice code, Claude also made the blocked-mic message more specific. When macOS itself blocks the browser, Chrome's error says "Permission denied by system", and the app now points straight to System Settings and says to reopen the browser.

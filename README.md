@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-54_passing-2EA44F?logo=vitest&logoColor=white" alt="54 tests passing" />
+<img src="https://img.shields.io/badge/tests-106_passing-2EA44F?logo=vitest&logoColor=white" alt="106 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Run it locally](#run-it-locally) · [Design notes](#design-notes) · [Prompt history](PROMPTS.md)
 
@@ -173,9 +173,11 @@ To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 54 unit tests: target validation, probes with a stubbed `fetch`, rate-limit handling, triage and stats |
+| `npm test` | 106 unit tests: target validation, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
+
+The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The parts that only run inside Cloudflare's runtime, the Workflow's steps and the agent's wiring, were checked against the deployed app.
 
 ### Rate limiting
 
@@ -221,19 +223,20 @@ I first used the [Workers Rate Limiting](https://developers.cloudflare.com/worke
 src/
   server/
     index.ts        Worker entry: /healthz, /api/transcribe, routeAgentRequest
+    transcribe.ts   /api/transcribe: voice clips to Whisper, with origin, size and rate checks
     agent.ts        SreAgent: chat, state, SQLite, scheduler, workflow callbacks
     workflow.ts     IncidentWorkflow
     tools.ts        tool definitions for the LLM
     diagnostics.ts  DNS over HTTPS, HTTP check, edge trace
     analysis.ts     triage rules and fallback report
-    monitoring.ts   monitor status, backoff, HTTP verdict, sliding window
+    monitoring.ts   monitor status and state changes, backoff, HTTP verdict, sliding window
     ratelimit.ts    RateLimiter Durable Object and the limit rules
     prompts.ts      every runtime prompt sent to the LLM
     stats.ts        uptime and percentile summaries
     validate.ts     target validation
   client/           React UI (chat, voice, ops panel, report viewer)
   shared/types.ts   types shared by the Worker and the UI
-test/               Vitest unit tests
+test/               Vitest unit tests (Node, no Cloudflare account needed)
 docs/               screenshots used in this README
 wrangler.jsonc      bindings: AI, Durable Objects, Workflow, assets
 ```

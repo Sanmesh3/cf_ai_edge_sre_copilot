@@ -28,7 +28,7 @@ import {
   type Monitor
 } from "../shared/types";
 import { httpCheck, type HttpCheckResult } from "./diagnostics";
-import { backoffMs, classify } from "./monitoring";
+import { applyCheck, isDue, RecentResults } from "./monitoring";
 import { chatSystemPrompt } from "./prompts";
 import { allow, ProbeLimitError } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
@@ -165,7 +165,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   // Check history (SQLite)
   // -------------------------------------------------------------------------
 
-  #recentChecks = new Map<string, HttpCheckResult>();
+  #recentChecks = new RecentResults<HttpCheckResult>(LIMITS.checkCacheSeconds * 1000, 50);
 
   /**
    * Every HTTP check from chat, monitors and the panel goes through here.
@@ -174,16 +174,13 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
    * per-host limit. Throws ProbeLimitError when that limit is reached.
    */
   async probe(url: string, { reuseRecent = false } = {}): Promise<HttpCheckResult & { reused?: boolean }> {
-    const cached = this.#recentChecks.get(url);
-    if (reuseRecent && cached && Date.now() - cached.checkedAt < LIMITS.checkCacheSeconds * 1000) {
-      return { ...cached, reused: true };
-    }
+    const cached = reuseRecent ? this.#recentChecks.get(url, Date.now()) : undefined;
+    if (cached) return { ...cached, reused: true };
     const host = new URL(url).hostname;
     const limited = await allow(this.env, "host", host);
     if (!limited.ok) throw new ProbeLimitError(host, limited.retryAfterSeconds);
     const result = await httpCheck(url, { timeoutMs: 8000 });
     this.#recentChecks.set(url, result);
-    if (this.#recentChecks.size > 50) this.#recentChecks.delete(this.#recentChecks.keys().next().value!);
     return result;
   }
 
@@ -314,14 +311,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       });
     }
 
-    // A small tolerance keeps a 1-minute monitor from skipping a beat when
-    // the alarm fires slightly early.
-    // Hosts that rate-limited us wait out their backoff before the next check.
-    const due = live.filter(
-      (m) =>
-        (m.lastCheckedAt === null || now - m.lastCheckedAt >= m.intervalMinutes * 60_000 - 15_000) &&
-        (!m.backoffUntil || now >= m.backoffUntil - 15_000)
-    );
+    const due = live.filter((m) => isDue(m, now));
     const results = await Promise.all(
       due.map(async (m) => {
         try {
@@ -349,70 +339,24 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     const monitor = this.state.monitors.find((m) => m.id === monitorId);
     if (!monitor) return;
 
-    const status = classify(result);
+    // The rules live in monitoring.ts (applyCheck), where they are unit tested.
+    const { monitor: next, event } = applyCheck(monitor, result);
+    this.#setMonitors(this.state.monitors.map((m) => (m.id === monitorId ? next : m)));
+    if (!event) return;
 
-    // Rate-limited: the host is up, but we learned nothing else. Don't count
-    // it as a failure or a recovery. Back off so we stop adding to the load.
-    if (status === "limited") {
-      const streak = (monitor.limitedStreak ?? 0) + 1;
-      const wait = backoffMs(monitor.intervalMinutes, streak, result.retryAfterSeconds);
-      this.#setMonitors(
-        this.state.monitors.map((m) =>
-          m.id === monitorId
-            ? {
-                ...m,
-                lastCheckedAt: result.checkedAt,
-                lastStatus: status,
-                lastHttpStatus: result.status,
-                lastLatencyMs: result.latencyMs,
-                lastColo: result.colo,
-                lastError: null,
-                limitedStreak: streak,
-                backoffUntil: result.checkedAt + wait
-              }
-            : m
-        )
-      );
-      if (streak === 1) {
-        this.#alert({
-          type: "alert",
-          level: "warning",
-          title: `${monitor.url} is rate-limiting the monitor`,
-          detail: `HTTP ${result.status}: the site answered, so it's up. Checking less often (next in ${Math.round(wait / 60_000)} min) until it stops.`
-        });
-      }
-      return;
-    }
-
-    const failures = status === "down" ? monitor.consecutiveFailures + 1 : 0;
-    const wasDown = monitor.consecutiveFailures >= LIMITS.failuresBeforeIncident;
-
-    this.#setMonitors(
-      this.state.monitors.map((m) =>
-        m.id === monitorId
-          ? {
-              ...m,
-              lastCheckedAt: result.checkedAt,
-              lastStatus: status,
-              lastHttpStatus: result.status,
-              lastLatencyMs: result.latencyMs,
-              lastColo: result.colo,
-              lastError: result.error ?? null,
-              consecutiveFailures: failures,
-              limitedStreak: 0,
-              backoffUntil: null
-            }
-          : m
-      )
-    );
-
-    if (failures === LIMITS.failuresBeforeIncident) {
-      const reason = result.error ?? `HTTP ${result.status}`;
+    if (event.kind === "rate-limited") {
+      this.#alert({
+        type: "alert",
+        level: "warning",
+        title: `${monitor.url} is rate-limiting the monitor`,
+        detail: `HTTP ${result.status}: the site answered, so it's up. Checking less often (next in ${Math.round(event.waitMs / 60_000)} min) until it stops.`
+      });
+    } else if (event.kind === "down") {
       this.#alert({
         type: "alert",
         level: "critical",
         title: `${monitor.url} is DOWN`,
-        detail: `${failures} consecutive failed checks (${reason}). Starting an investigation.`
+        detail: `${event.failures} consecutive failed checks (${event.reason}). Starting an investigation.`
       });
       const alreadyOpen = this.state.incidents.some(
         (i) => i.url === monitor.url && (i.status === "investigating" || i.status === "analyzed")
@@ -421,14 +365,14 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
         try {
           await this.startInvestigation(
             monitor.url,
-            `Monitor saw ${failures} consecutive failed checks (${reason}).`,
+            `Monitor saw ${event.failures} consecutive failed checks (${event.reason}).`,
             "monitor"
           );
         } catch (err) {
           console.error("auto-investigation failed to start", err);
         }
       }
-    } else if (wasDown && status !== "down") {
+    } else {
       const open = this.state.incidents.filter(
         (i) => i.url === monitor.url && i.status !== "resolved" && i.status !== "failed"
       );

@@ -13,9 +13,9 @@
 //
 // I first used the Workers Rate Limiting binding. It's fast, but its counts
 // are approximate and kept per Cloudflare location, and in production it let
-// 40+ requests a minute through a limit of 15. A per-host limit is meant to
-// be global anyway, which is what Cloudflare's docs suggest Durable Objects
-// for.
+// more than 100 requests from one IP through a limit of 15 a minute over a
+// few minutes. A per-host limit is meant to be global anyway, which is what
+// Cloudflare's docs suggest Durable Objects for.
 
 import { DurableObject } from "cloudflare:workers";
 import { LIMITS } from "../shared/types";
