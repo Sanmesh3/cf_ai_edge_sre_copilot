@@ -75,16 +75,16 @@ export function ToolCard({ part }: { part: Part }) {
         <span className="shrink-0 font-medium whitespace-nowrap text-zinc-200">
           {LABELS[name] ?? name}
         </span>
-        <code className="truncate text-zinc-400">{describeInput(name, input)}</code>
+        <code className="min-w-0 shrink-[3] truncate text-zinc-400">{describeInput(name, input)}</code>
         <span
           className={cx(
-            "ml-auto shrink-0 truncate pl-2",
+            "ml-auto min-w-0 truncate pl-2",
             summary?.tone === "bad" || errored ? "text-red-400" : "text-zinc-400"
           )}
         >
           {running ? "running…" : errored ? "failed" : summary?.text}
         </span>
-        <span className="text-zinc-600 transition group-open:rotate-90">›</span>
+        <span className="shrink-0 text-zinc-600 transition group-open:rotate-90">›</span>
       </summary>
       <pre className="max-h-72 overflow-auto border-t border-zinc-800 px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
         {errored
