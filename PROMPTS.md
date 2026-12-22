@@ -1,0 +1,66 @@
+# Prompt history
+
+The assignment asks for the prompts used during AI-assisted development. I built this project with Claude Code (Claude Opus 5.5) in a single session. My prompts are copied below exactly as I typed them, in order. Where Claude asked me to choose between options, I've recorded the question and my answer.
+
+The prompts the app sends to Llama 3.3 at runtime are a separate thing. They're all in [`src/server/prompts.ts`](src/server/prompts.ts).
+
+## Session 1 (2026-12-21)
+
+### Prompt 1
+
+> My GitHub: https://github.com/Sanmesh3
+
+### Prompt 2
+
+> In this job application: https://job-boards.greenhouse.io/cloudflare/jobs/8494821?gh_jid=8494821#application-form they have an assignment [Image #1]. Link: https://agents.cloudflare.com/ Documentation: https://developers.cloudflare.com/agents/
+
+Attached: a screenshot of the application form's "Optional Assignment" field. It lists the required components (an LLM, workflow/coordination, user input via chat or voice, and memory or state) and says prompt history has to be submitted.
+
+### Clarifying questions from Claude, and my answers
+
+Claude read the job posting (Systems Reliability Engineer, Edge) and asked two questions before writing code.
+
+1. What should the app be? Options were an "Edge SRE copilot" (live DNS/HTTP checks from the edge, monitors, incident memory, an investigation Workflow), an incident triage assistant without live checks, or a general-purpose agent.
+   My answer: **Edge SRE copilot**.
+2. My local Node was v16, and the tooling needs Node 20+. How should I upgrade?
+   My answer: **Install Node 22 side by side and keep my default Node.** Claude installed the official Node 22 build into `~/.local/node22`, because my Homebrew was too old to have a `node@22` formula.
+
+### What Claude did with these prompts
+
+For transparency, this is the work that followed, without any further prompts from me:
+
+- Read the Agents SDK docs, the official `cloudflare/agents-starter` template, and the type definitions of the installed packages (`agents`, `@cloudflare/ai-chat`, `ai`) to get the current APIs right.
+- Checked that Llama 3.3 is still available on Workers AI and supports function calling.
+- Wrote the Worker, agent, workflow, tools, triage rules, React UI and unit tests.
+- Ran the app locally in offline mode and tested it end to end: added monitors, watched the 60-second scheduler fire, ran investigations against an NXDOMAIN domain and a healthy Cloudflare-proxied site, and read reports. It found and fixed two issues along the way: investigations now skip HTTP probes when DNS fails, and model errors now show in the chat instead of failing silently.
+
+### Connecting Workers AI
+
+I ran `npx wrangler login` myself. The dev server then failed with Cloudflare API error 10063 (no workers.dev subdomain on the account), and Claude pointed me to the dashboard onboarding page from Wrangler's error message.
+
+### Prompt 3
+
+> Tried opening https://dash.cloudflare.com/&lt;account-id&gt;/workers/onboarding and got: 404 | We can't find the page you're looking for.
+
+(Account ID redacted.) Claude looked up Cloudflare's current workers.dev docs and sent me to the Workers & Pages page instead.
+
+### Prompt 4
+
+> Opened new link, this is what I see: [Image #2]. What to do now? Where to look/go?
+
+Attached: a screenshot of the Workers & Pages dashboard, which already showed a workers.dev subdomain on the account. Claude restarted the dev server. Model calls then failed with a TLS handshake error, because the new subdomain's certificate hadn't been issued yet. While waiting, Claude shortened model error messages so they no longer include stack traces or local file paths.
+
+### Testing with Llama 3.3
+
+Once the certificate was live (about a minute later), Claude tested the chat in the browser with the example prompts and a few follow-ups. Tool calling worked from the first message. It then made these changes based on what Llama 3.3 actually did:
+
+- The model narrated which functions it ran and put its verdict last. The system prompt now asks for a one-line verdict first, evidence bullets after it, and no tool names.
+- It called `watch_endpoint` twice for one request (harmless, since monitors are deduplicated by URL). The prompt now says to call each tool at most once per question.
+- Asked for uptime, it said "up for the last 24 hours" based on two checks a minute apart. The cause was the history tool reporting its 24-hour lookback window. The tool now reports the span the data actually covers ("4 checks over 3 minutes"), and so does the baseline line in investigation reports.
+- Tool schemas accept numbers sent as strings and lowercase DNS record types, which Llama sometimes sends.
+
+### Prompt 5
+
+> https://github.com/Sanmesh3/cf_ai_edge_sre_copilot
+
+I created the empty GitHub repo and sent the link. Claude scanned the files for secrets and account identifiers, then made the first commit and pushed it.

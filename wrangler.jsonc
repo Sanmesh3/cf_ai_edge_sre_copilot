@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-ai-edge-sre-copilot",
+  "main": "src/server/index.ts",
+  "compatibility_date": "2026-12-15",
+  "compatibility_flags": ["nodejs_compat"],
+  // Workers AI always runs remotely, even under `npm run dev`.
+  "ai": { "binding": "AI", "remote": true },
+  // The React UI is built by Vite and served as static assets.
+  // Requests under /agents/* go to the Worker, which hands them to the agent.
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/agents/*", "/healthz"]
+  },
+  // One SreAgent Durable Object per browser session. It holds chat history,
+  // synced state, a SQLite check history, and scheduled health checks.
+  "durable_objects": {
+    "bindings": [{ "name": "SreAgent", "class_name": "SreAgent" }]
+  },
+  // Durable, multi-step incident investigation.
+  "workflows": [
+    {
+      "name": "incident-investigation",
+      "binding": "INCIDENT_WORKFLOW",
+      "class_name": "IncidentWorkflow"
+    }
+  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SreAgent"] }],
+  "observability": { "enabled": true }
+}

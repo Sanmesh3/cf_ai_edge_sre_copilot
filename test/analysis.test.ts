@@ -1,0 +1,129 @@
+import { describe, expect, it } from "vitest";
+import { fallbackReport, triage, type Evidence } from "../src/server/analysis";
+import type { DnsResult, HttpCheckResult } from "../src/server/diagnostics";
+import { percentile, summarizeChecks } from "../src/server/stats";
+
+const dns = (rcode: string, answers: DnsResult["answers"] = []): DnsResult => ({
+  hostname: "example.com",
+  recordType: "A",
+  resolver: "1.1.1.1",
+  rcode,
+  dnssecValidated: false,
+  answers,
+  latencyMs: 10
+});
+
+const A = [{ name: "example.com", type: "A", ttl: 60, data: "104.16.1.1" }];
+
+const probe = (status: number | null, latencyMs = 100, error?: string): HttpCheckResult => ({
+  url: "https://example.com/",
+  finalUrl: "https://example.com/",
+  ok: status !== null && status >= 200 && status < 400,
+  status,
+  latencyMs,
+  redirects: [],
+  headers: {},
+  cfRay: "abc-SJC",
+  colo: "SJC",
+  servedByCloudflare: true,
+  checkedAt: 0,
+  ...(error ? { error } : {})
+});
+
+function evidence(overrides: Partial<Evidence> = {}): Evidence {
+  return {
+    url: "https://example.com/",
+    hostname: "example.com",
+    symptom: "users report errors",
+    dns: { a: dns("NOERROR", A), aaaa: dns("NOERROR"), cname: dns("NOERROR") },
+    probes: [probe(200), probe(200), probe(200)],
+    trace: { hostname: "example.com", proxied: true, colo: "SJC", httpVersion: "http/2", tlsVersion: "TLSv1.3", location: "US" },
+    baseline: null,
+    ...overrides
+  };
+}
+
+describe("triage", () => {
+  it("flags NXDOMAIN as a SEV1 DNS issue", () => {
+    const f = triage(evidence({ dns: { a: dns("NXDOMAIN"), aaaa: dns("NXDOMAIN"), cname: dns("NXDOMAIN") } }));
+    expect(f).toMatchObject({ severity: "sev1", category: "dns" });
+    expect(f.headline).toContain("NXDOMAIN");
+  });
+
+  it("flags SERVFAIL and points at DNSSEC", () => {
+    const f = triage(evidence({ dns: { a: dns("SERVFAIL"), aaaa: dns("SERVFAIL"), cname: dns("SERVFAIL") } }));
+    expect(f.category).toBe("dns");
+    expect(f.nextSteps.join(" ")).toContain("DNSSEC");
+  });
+
+  it("explains Cloudflare 52x origin errors", () => {
+    const f = triage(evidence({ probes: [probe(522), probe(522), probe(522)] }));
+    expect(f).toMatchObject({ severity: "sev1", category: "origin-error" });
+    expect(f.signals.join(" ")).toContain("timed out");
+  });
+
+  it("classifies generic 5xx", () => {
+    expect(triage(evidence({ probes: [probe(503), probe(503), probe(503)] })).category).toBe("http-5xx");
+  });
+
+  it("classifies unreachable hosts", () => {
+    const f = triage(evidence({ probes: [probe(null, 10000, "Request timed out"), probe(null, 10000, "Request timed out")] }));
+    expect(f.category).toBe("connectivity");
+    expect(f.headline).toContain("timed out");
+  });
+
+  it("detects flapping", () => {
+    const f = triage(evidence({ probes: [probe(200), probe(502), probe(200)] }));
+    expect(f).toMatchObject({ severity: "sev2", category: "flapping" });
+  });
+
+  it("detects 4xx as low severity", () => {
+    expect(triage(evidence({ probes: [probe(404), probe(404), probe(404)] }))).toMatchObject({
+      severity: "sev3",
+      category: "http-4xx"
+    });
+  });
+
+  it("flags latency regressions against the baseline", () => {
+    const baseline = summarizeChecks(
+      Array.from({ length: 10 }, (_, i) => ({ ts: i, ok: 1, status: 200, latency_ms: 80, colo: "SJC", error: null })),
+      24
+    );
+    const f = triage(evidence({ probes: [probe(200, 900), probe(200, 950), probe(200, 1000)], baseline }));
+    expect(f.category).toBe("latency");
+  });
+
+  it("reports healthy when nothing reproduces", () => {
+    const f = triage(evidence());
+    expect(f.category).toBe("healthy");
+    expect(fallbackReport(evidence(), f)).toContain("Recommended next steps");
+  });
+});
+
+describe("stats", () => {
+  it("computes nearest-rank percentiles", () => {
+    const xs = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+    expect(percentile(xs, 50)).toBe(50);
+    expect(percentile(xs, 95)).toBe(100);
+    expect(percentile([], 50)).toBeNull();
+  });
+
+  it("summarizes uptime and the last failure", () => {
+    const s = summarizeChecks(
+      [
+        { ts: 1000, ok: 1, status: 200, latency_ms: 100, colo: "SJC", error: null },
+        { ts: 2000, ok: 0, status: 503, latency_ms: 50, colo: "SJC", error: null },
+        { ts: 3000, ok: 1, status: 200, latency_ms: 300, colo: "LAX", error: null },
+        { ts: 4000, ok: 0, status: null, latency_ms: 8000, colo: null, error: "Request timed out" }
+      ],
+      24
+    );
+    expect(s.checks).toBe(4);
+    expect(s.observedMinutes).toBe(0); // 3 seconds between first and last check
+    expect(s.failures).toBe(2);
+    expect(s.uptimePct).toBe(50);
+    expect(s.p50LatencyMs).toBe(100);
+    expect(s.colos).toEqual(["SJC", "LAX"]);
+    expect(s.lastFailure).toMatchObject({ error: "Request timed out" });
+  });
+});

@@ -1,0 +1,8 @@
+{
+  "extends": "agents/tsconfig",
+  "compilerOptions": {
+    // Runtime and binding types come from `wrangler types` (env.d.ts).
+    "types": ["node", "vite/client"]
+  },
+  "include": ["src", "test", "env.d.ts", "vite.config.ts", "vitest.config.ts"]
+}
