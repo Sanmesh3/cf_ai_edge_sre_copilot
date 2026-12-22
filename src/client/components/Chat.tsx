@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import { cx } from "../lib";
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
-import { useSpeech } from "./useSpeech";
+import { useVoice } from "./useVoice";
 
 const EXAMPLES = [
   "Is cloudflare.com healthy right now? Check DNS and HTTP.",
@@ -25,12 +25,11 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
   const [input, setInput] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const speech = useSpeech((text, isFinal) => {
-    setInput(text);
-    if (isFinal && text) {
-      onSend(text);
-      setInput("");
-    }
+  // A transcript is sent right away, like a voice assistant. If a reply is
+  // still streaming, it waits in the input box instead.
+  const voice = useVoice((text) => {
+    if (busy) setInput(text);
+    else onSend(text);
   });
 
   useEffect(() => {
@@ -93,22 +92,36 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={onKeyDown}
             rows={1}
-            placeholder={speech.listening ? "Listening…" : "Ask about a host…"}
+            placeholder={
+              voice.state === "recording"
+                ? "Listening… pause or tap the mic to finish"
+                : voice.state === "transcribing"
+                  ? "Transcribing…"
+                  : "Ask about a host…"
+            }
             className="max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-base sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />
-          {speech.supported && (
+          {voice.supported && (
             <button
               type="button"
-              onClick={speech.listening ? speech.stop : speech.start}
-              title={speech.listening ? "Stop listening" : "Speak your question"}
+              onClick={voice.state === "recording" ? voice.stop : () => void voice.start()}
+              disabled={voice.state === "transcribing"}
+              title={voice.state === "recording" ? "Finish speaking" : "Speak your question"}
+              aria-label={voice.state === "recording" ? "Finish speaking" : "Speak your question"}
               className={cx(
-                "flex size-9 items-center justify-center rounded-lg border transition",
-                speech.listening
+                "flex size-9 shrink-0 items-center justify-center rounded-lg border transition disabled:opacity-60",
+                voice.state === "recording"
                   ? "animate-pulse border-red-500/60 bg-red-500/15 text-red-300"
-                  : "border-zinc-700 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200"
+                  : voice.state === "transcribing"
+                    ? "border-zinc-700 text-zinc-500"
+                    : "border-zinc-700 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200"
               )}
             >
-              <MicIcon />
+              {voice.state === "transcribing" ? (
+                <span className="size-3.5 animate-spin rounded-full border-2 border-zinc-500 border-t-transparent" />
+              ) : (
+                <MicIcon />
+              )}
             </button>
           )}
           {busy ? (
@@ -129,8 +142,8 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
             </button>
           )}
         </div>
-        {speech.error && (
-          <p className="mx-auto mt-1 max-w-3xl text-xs text-red-400">Voice: {speech.error}</p>
+        {voice.error && (
+          <p className="mx-auto mt-1 max-w-3xl text-xs text-red-400">Voice: {voice.error}</p>
         )}
       </form>
     </section>

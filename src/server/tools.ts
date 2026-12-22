@@ -5,13 +5,9 @@ import { tool } from "ai";
 import { z } from "zod";
 import { LIMITS } from "../shared/types";
 import type { SreAgent } from "./agent";
-import {
-  DNS_RECORD_TYPES,
-  dnsLookup,
-  edgeTrace,
-  httpCheck,
-  type DnsRecordType
-} from "./diagnostics";
+import { DNS_RECORD_TYPES, dnsLookup, edgeTrace, type DnsRecordType } from "./diagnostics";
+import { verdict } from "./monitoring";
+import { ProbeLimitError } from "./ratelimit";
 import { hostnameFrom, normalizeTarget } from "./validate";
 
 export function createTools(agent: SreAgent) {
@@ -50,25 +46,34 @@ export function createTools(agent: SreAgent) {
 
     http_check: tool({
       description:
-        "Send an HTTP GET to a URL from Cloudflare's network and report the status code, latency, redirect chain and key headers. probedFrom is the Cloudflare data center that ran the check. This check can't tell whether the site is behind Cloudflare; use edge_trace for that.",
+        "Send an HTTP GET to a URL from Cloudflare's network and report the status code, latency, redirect chain and key headers. Start your answer from the verdict field. probedFrom is the Cloudflare data center that ran the check. This check can't tell whether the site is behind Cloudflare; use edge_trace for that.",
       inputSchema: z.object({
         url: z.string().describe("URL or hostname, e.g. https://example.com/health")
       }),
       execute: async ({ url }) => {
         const target = normalizeTarget(url);
         if (!target.ok) return { error: target.reason };
-        const result = await httpCheck(target.url.toString());
-        agent.recordCheck(target.url.toString(), result, "chat");
+        let result;
+        try {
+          result = await agent.probe(target.url.toString(), { reuseRecent: true });
+        } catch (err) {
+          if (err instanceof ProbeLimitError) return { error: err.message };
+          throw err;
+        }
+        if (!result.reused) agent.recordCheck(target.url.toString(), result, "chat");
         // Cloudflare adds cf-cache-status to every Worker subrequest, so it would mislead here.
         const { "cf-cache-status": _cache, ...headers } = result.headers;
         return {
+          verdict: verdict(result),
           url: result.url,
           finalUrl: result.finalUrl,
           ok: result.ok,
           status: result.status,
           latencyMs: result.latencyMs,
           redirects: result.redirects,
-          probedFrom: result.colo,
+          ...(result.colo ? { probedFrom: result.colo } : {}),
+          ...(result.throttled ? { rateLimited: true } : {}),
+          ...(result.retryAfterSeconds !== null ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
           headers,
           ...(result.error ? { error: result.error } : {})
         };

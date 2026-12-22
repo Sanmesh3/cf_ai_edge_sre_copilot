@@ -7,6 +7,8 @@ export interface CheckRow {
   latency_ms: number | null;
   colo: string | null;
   error: string | null;
+  /** 1 when the host rate-limited the probe. Not a failure, and no usable latency. */
+  throttled?: number;
 }
 
 export interface CheckSummary {
@@ -15,6 +17,8 @@ export interface CheckSummary {
   /** How much time the stored checks actually span (first to last check). */
   observedMinutes: number;
   checks: number;
+  /** Checks the host rate-limited. Left out of uptime and latency. */
+  rateLimited: number;
   failures: number;
   uptimePct: number | null;
   p50LatencyMs: number | null;
@@ -33,10 +37,13 @@ export function percentile(values: number[], p: number): number | null {
 }
 
 export function summarizeChecks(rows: CheckRow[], windowHours: number): CheckSummary {
-  const latencies = rows
+  // A rate-limited check proves the host answered but measures nothing useful,
+  // so uptime and latency come only from checks that got a real answer.
+  const measured = rows.filter((r) => r.throttled !== 1);
+  const latencies = measured
     .filter((r) => r.ok === 1 && r.latency_ms !== null)
     .map((r) => r.latency_ms as number);
-  const failures = rows.filter((r) => r.ok !== 1);
+  const failures = measured.filter((r) => r.ok !== 1);
   const last = failures.reduce<CheckRow | null>(
     (acc, r) => (acc === null || r.ts > acc.ts ? r : acc),
     null
@@ -48,11 +55,12 @@ export function summarizeChecks(rows: CheckRow[], windowHours: number): CheckSum
       ? Math.round((Math.max(...times) - Math.min(...times)) / 60_000)
       : 0,
     checks: rows.length,
+    rateLimited: rows.length - measured.length,
     failures: failures.length,
     uptimePct:
-      rows.length === 0
+      measured.length === 0
         ? null
-        : Math.round(((rows.length - failures.length) / rows.length) * 10_000) / 100,
+        : Math.round(((measured.length - failures.length) / measured.length) * 10_000) / 100,
     p50LatencyMs: percentile(latencies, 50),
     p95LatencyMs: percentile(latencies, 95),
     maxLatencyMs: latencies.length ? Math.max(...latencies) : null,

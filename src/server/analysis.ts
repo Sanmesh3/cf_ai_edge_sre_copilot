@@ -26,6 +26,8 @@ export type FindingCategory =
   | "http-4xx"
   | "flapping"
   | "latency"
+  | "rate-limited"
+  | "inconclusive"
   | "healthy";
 
 export interface Finding {
@@ -116,13 +118,49 @@ export function triage(e: Evidence): Finding {
   }
 
   // 2. HTTP probes.
-  const probes = e.probes;
+  const statuses = e.probes.map((p) => p.status ?? "error").join(", ");
+  signals.push(`HTTP probes (${e.probes.length}): ${statuses}`);
+  const colos = [...new Set(e.probes.map((p) => p.colo).filter(Boolean))];
+  if (colos.length) signals.push(`Probed from colo(s): ${colos.join(", ")}`);
+
+  // A rate-limited probe (HTTP 429 or a bot challenge) proves the server
+  // answered, but says nothing about its health. Judge the rest without it.
+  const throttled = e.probes.filter((p) => p.throttled);
+  const probes = e.probes.filter((p) => !p.throttled);
+  if (throttled.length) {
+    const wait = throttled.find((p) => p.retryAfterSeconds !== null)?.retryAfterSeconds;
+    signals.push(
+      `${throttled.length} of ${e.probes.length} probes were rate-limited (HTTP ${throttled[0].status})` +
+        (wait != null ? `, Retry-After ${wait} s` : "")
+    );
+  }
+  if (throttled.length > 0 && probes.length === 0) {
+    return {
+      severity: "sev3",
+      category: "rate-limited",
+      headline: `${e.hostname} is reachable but rate-limits automated probes (HTTP ${throttled[0].status})`,
+      signals,
+      nextSteps: [
+        "The server answered every probe, so it is up. It refused automated requests from Cloudflare's network, which large sites often do to cloud IP ranges.",
+        "Confirm from a normal browser or another network that real users get through.",
+        "If this is your site and real users also see 429s, review your rate limiting and bot rules."
+      ]
+    };
+  }
+  if (e.probes.length === 0) {
+    return {
+      severity: "sev3",
+      category: "inconclusive",
+      headline: `No HTTP probes ran against ${e.hostname}`,
+      signals: [...signals, "This app's per-host check limit was reached, so it sent no HTTP probes"],
+      nextSteps: [
+        "DNS answered. Run the investigation again in a minute, once the per-host limit resets.",
+        "Check the site from a browser in the meantime."
+      ]
+    };
+  }
   const failed = probes.filter((p) => !p.ok);
   const errored = probes.filter((p) => p.status === null);
-  const statuses = probes.map((p) => p.status ?? "error").join(", ");
-  signals.push(`HTTP probes (${probes.length}): ${statuses}`);
-  const colos = [...new Set(probes.map((p) => p.colo).filter(Boolean))];
-  if (colos.length) signals.push(`Probed from colo(s): ${colos.join(", ")}`);
 
   if (failed.length === probes.length && probes.length > 0) {
     if (errored.length === probes.length) {
@@ -264,6 +302,7 @@ export function compactEvidence(e: Evidence) {
       latencyMs: p.latencyMs,
       probedFrom: p.colo,
       redirects: p.redirects.length,
+      ...(p.throttled ? { rateLimited: true, retryAfterSeconds: p.retryAfterSeconds } : {}),
       // Only meaningful when the host is behind Cloudflare; Worker subrequests always carry one.
       ...(e.trace.proxied ? { cfCacheStatus: p.headers["cf-cache-status"] ?? null } : {}),
       error: p.error ?? null

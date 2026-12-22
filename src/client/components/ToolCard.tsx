@@ -30,8 +30,8 @@ function describeOutput(name: string, o: Json): { text: string; tone: "ok" | "ba
     }
     case "http_check":
       return {
-        text: `HTTP ${o.status} · ${o.latencyMs} ms${o.probedFrom ? ` · from ${o.probedFrom}` : ""}`,
-        tone: o.ok ? "ok" : "bad"
+        text: `HTTP ${o.status}${o.rateLimited ? " · rate-limited" : ""} · ${o.latencyMs} ms${o.probedFrom ? ` · from ${o.probedFrom}` : ""}`,
+        tone: o.ok ? "ok" : o.rateLimited ? "neutral" : "bad"
       };
     case "edge_trace":
       return o.proxied

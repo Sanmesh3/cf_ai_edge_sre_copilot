@@ -115,3 +115,23 @@ GitHub listed Claude as a contributor because every commit ended with a `Co-Auth
 For the About section, Claude added a description, the live demo link and topics through my GitHub session in Chrome.
 
 The README now has a header with the app icon, badges and a live demo button. It also has screenshots of the desktop, phone and report views, Mermaid diagrams for the architecture and the investigation flow, tables for the example prompts and scripts, and a collapsible project layout. While taking the phone screenshot, Claude saw the "Start investigation" card's status text run past the card's edge, and fixed the card so long summaries truncate.
+
+### Prompt 10
+
+> The mic didn't work on laptop but worked on mobile. I asked it to lookup google.com and it told me it is down HTTP 429. Google is not down, how was this mistake made. Provide better solution to rate limiting.
+
+**Why google.com was called down.** Google answers many requests from cloud IP ranges, Cloudflare Workers included, with HTTP 429 Too Many Requests. The response came back in milliseconds, so Google was clearly up. But the app treated every status outside 2xx and 3xx as a failure, and the model reported what it was given. Now a 429, or a 403/503 bot challenge (`cf-mitigated: challenge`), means "reachable, but refused an automated request":
+
+- The HTTP check marks the result `throttled` and parses `Retry-After`, as seconds or an HTTP date, capped at an hour.
+- The chat tool leads with a verdict line ("UP. The server answered but refused this automated probe..."), and the system prompt says a 429 is never an outage.
+- Monitors get a new `limited` status (violet in the panel). It doesn't count toward the 2 failures that open an incident, and the monitor backs off: twice its interval per limited check in a row, never sooner than `Retry-After`, at most an hour.
+- Triage has a `rate-limited` category (SEV3). Investigations stop probing after the first 429, and uptime and latency stats leave refused checks out.
+- The probe still identifies itself honestly. Pretending to be a browser to get past Google's bot rules would be the wrong fix.
+
+**The app's own rate limits.** There were none per visitor before. Now there are three: probes per target host across all sessions (30 a minute), Workers AI calls per client IP for chat and voice (15 a minute), and investigations per client IP (5 a minute). Claude built them on the Workers Rate Limiting binding first. It held the limit exactly in local dev, but in production it let more than 100 requests from one IP through a 15-a-minute limit over about four minutes. Its counts are approximate and kept per location, by design. Claude replaced it with a small `RateLimiter` Durable Object that keeps a sliding-window log per rule and key, which is exact and global. After redeploying, the 16th request in a minute got HTTP 429 with an accurate `Retry-After`, and a chat message sent while over the limit got a plain "try again in 44 seconds" reply without calling the model.
+
+**Voice on the laptop.** The mic button used the Web Speech API, which sends audio to the browser vendor's speech service. That service is what failed on desktop Chrome, and Firefox doesn't have the API at all. Voice now records a clip with `MediaRecorder`, stops after 1.5 seconds of silence (30 seconds at most), and posts it to a new `/api/transcribe` route that runs Whisper (`@cf/openai/whisper-large-v3-turbo`) on Workers AI. Blocked mic, missing mic and a mic in use by another app each get a message that says what to do, including the macOS privacy setting.
+
+Claude didn't use my microphone to test this. It generated spoken questions with macOS `say` and checked them three ways: posted straight to the live `/api/transcribe` (transcribed word for word), fed to the real mic button locally by swapping `getUserMedia` for a stream that played the clip (the hook stopped on its own, Whisper transcribed "Is cloudflare.com up?", and the question was sent), and with a simulated "permission denied" error to check the message.
+
+**Checked live after deploying:** "Is google.com up?" now answers "google.com is reachable but rate-limited the probe." A google.com monitor showed `limited` with "Next check in 10 min." An investigation finished as SEV3 rate-limited after one probe, and its report says this is not an outage. There are 54 unit tests now, up from 38, including Retry-After parsing, 429 and challenge detection, backoff, the sliding window, and triage of all-limited and partly limited probes.

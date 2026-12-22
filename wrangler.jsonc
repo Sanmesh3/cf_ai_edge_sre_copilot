@@ -8,15 +8,20 @@
   "ai": { "binding": "AI", "remote": true },
   // The React UI is built by Vite and served as static assets.
   // Requests under /agents/* go to the Worker, which hands them to the agent.
+  // /api/transcribe turns voice recordings into text with Workers AI.
   "assets": {
     "directory": "./public",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/agents/*", "/healthz"]
+    "run_worker_first": ["/agents/*", "/api/*", "/healthz"]
   },
   // One SreAgent Durable Object per browser session. It holds chat history,
   // synced state, a SQLite check history, and scheduled health checks.
   "durable_objects": {
-    "bindings": [{ "name": "SreAgent", "class_name": "SreAgent" }]
+    "bindings": [
+      { "name": "SreAgent", "class_name": "SreAgent" },
+      // Exact rate limits: one small instance per (rule, key). See src/server/ratelimit.ts.
+      { "name": "RATE_LIMITER", "class_name": "RateLimiter" }
+    ]
   },
   // Durable, multi-step incident investigation.
   "workflows": [
@@ -26,6 +31,9 @@
       "class_name": "IncidentWorkflow"
     }
   ],
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SreAgent"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SreAgent"] },
+    { "tag": "v2", "new_sqlite_classes": ["RateLimiter"] }
+  ],
   "observability": { "enabled": true }
 }

@@ -152,6 +152,17 @@ export interface HttpCheckResult {
    * says nothing about the target. edgeTrace is the check for that.
    */
   colo: string | null;
+  /** The server sent an HTTP response, whatever the status. DNS, TCP and TLS all worked. */
+  reachable: boolean;
+  /**
+   * The server refused this automated request: HTTP 429, or a bot challenge
+   * (403/503 with cf-mitigated: challenge). The site is up; we just couldn't
+   * measure it. Large sites often do this to requests from cloud IP ranges,
+   * Cloudflare Workers included.
+   */
+  throttled: boolean;
+  /** Seconds the server asked us to wait (Retry-After), capped at one hour. */
+  retryAfterSeconds: number | null;
   checkedAt: number;
   error?: string;
 }
@@ -165,9 +176,29 @@ const INTERESTING_HEADERS = [
   "via",
   "x-cache",
   "retry-after",
+  "cf-mitigated",
   "strict-transport-security",
   "alt-svc"
 ];
+
+/** Retry-After is either delay-seconds or an HTTP date. Returns seconds, capped at an hour. */
+export function parseRetryAfter(value: string | undefined | null, now = Date.now()): number | null {
+  if (!value) return null;
+  const v = value.trim();
+  let seconds: number;
+  if (/^\d+$/.test(v)) seconds = Number(v);
+  else {
+    const at = Date.parse(v);
+    if (Number.isNaN(at)) return null;
+    seconds = Math.ceil((at - now) / 1000);
+  }
+  return Math.min(3600, Math.max(0, seconds));
+}
+
+export function isThrottled(status: number | null, headers: Record<string, string>): boolean {
+  if (status === 429) return true;
+  return (status === 403 || status === 503) && headers["cf-mitigated"]?.toLowerCase() === "challenge";
+}
 
 /** "8f1c2a3b4d5e6f70-SJC" -> "SJC" */
 export function coloFromRay(ray: string | null): string | null {
@@ -195,6 +226,9 @@ export async function httpCheck(
     headers: {},
     cfRay: null,
     colo: null,
+    reachable: status !== null,
+    throttled: false,
+    retryAfterSeconds: null,
     checkedAt: started,
     error
   });
@@ -235,6 +269,9 @@ export async function httpCheck(
         headers,
         cfRay,
         colo: coloFromRay(cfRay),
+        reachable: true,
+        throttled: isThrottled(res.status, headers),
+        retryAfterSeconds: parseRetryAfter(headers["retry-after"]),
         checkedAt: started
       };
     }

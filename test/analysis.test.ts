@@ -25,6 +25,9 @@ const probe = (status: number | null, latencyMs = 100, error?: string): HttpChec
   headers: {},
   cfRay: "abc-SJC",
   colo: "SJC",
+  reachable: status !== null,
+  throttled: status === 429,
+  retryAfterSeconds: null,
   checkedAt: 0,
   ...(error ? { error } : {})
 });
@@ -92,6 +95,25 @@ describe("triage", () => {
     expect(f.category).toBe("latency");
   });
 
+  it("calls an all-429 host reachable and rate-limited, not down", () => {
+    const f = triage(evidence({ probes: [probe(429), probe(429), probe(429)] }));
+    expect(f).toMatchObject({ severity: "sev3", category: "rate-limited" });
+    expect(f.headline).toContain("reachable");
+  });
+
+  it("ignores rate-limited probes when the others succeed", () => {
+    const f = triage(evidence({ probes: [probe(200), probe(429), probe(200)] }));
+    expect(f.category).toBe("healthy");
+    expect(f.signals.join(" ")).toContain("1 of 3 probes were rate-limited");
+  });
+
+  it("is inconclusive, not healthy, when no probes ran", () => {
+    expect(triage(evidence({ probes: [] })).category).toBe("inconclusive");
+    // A dead name still reports DNS, since the probes were skipped on purpose.
+    const dead = triage(evidence({ probes: [], dns: { a: dns("SERVFAIL"), aaaa: dns("SERVFAIL"), cname: dns("SERVFAIL") } }));
+    expect(dead.category).toBe("dns");
+  });
+
   it("reports healthy when nothing reproduces", () => {
     const f = triage(evidence());
     expect(f.category).toBe("healthy");
@@ -124,5 +146,23 @@ describe("stats", () => {
     expect(s.p50LatencyMs).toBe(100);
     expect(s.colos).toEqual(["SJC", "LAX"]);
     expect(s.lastFailure).toMatchObject({ error: "Request timed out" });
+  });
+});
+
+describe("rate-limited checks in stats", () => {
+  it("leaves 429s out of uptime and latency", () => {
+    const s = summarizeChecks(
+      [
+        { ts: 1000, ok: 1, status: 200, latency_ms: 100, colo: "SJC", error: null, throttled: 0 },
+        { ts: 2000, ok: 0, status: 429, latency_ms: 20, colo: "SJC", error: null, throttled: 1 },
+        { ts: 3000, ok: 0, status: 429, latency_ms: 20, colo: "SJC", error: null, throttled: 1 }
+      ],
+      24
+    );
+    expect(s.checks).toBe(3);
+    expect(s.rateLimited).toBe(2);
+    expect(s.failures).toBe(0);
+    expect(s.uptimePct).toBe(100);
+    expect(s.p50LatencyMs).toBe(100);
   });
 });

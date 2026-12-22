@@ -5,6 +5,7 @@ import {
   edgeTrace,
   httpCheck,
   parseDohResponse,
+  parseRetryAfter,
   parseTrace
 } from "../src/server/diagnostics";
 
@@ -114,6 +115,42 @@ describe("httpCheck", () => {
     const r = await httpCheck("https://example.com/", { fetcher });
     expect(r.ok).toBe(false);
     expect(r.status).toBe(522);
+    expect(r.reachable).toBe(true);
+    expect(r.throttled).toBe(false);
+  });
+
+  it("marks 429 as reachable and throttled, with Retry-After", async () => {
+    const { fetcher } = fakeFetch({
+      "https://example.com/": () => new Response(null, { status: 429, headers: { "retry-after": "120" } })
+    });
+    const r = await httpCheck("https://example.com/", { fetcher });
+    expect(r).toMatchObject({ ok: false, reachable: true, throttled: true, retryAfterSeconds: 120 });
+  });
+
+  it("treats a Cloudflare bot challenge as throttled, but a plain 403 as a real answer", async () => {
+    const { fetcher } = fakeFetch({
+      "https://a.example.com/": () => new Response(null, { status: 403, headers: { "cf-mitigated": "challenge" } }),
+      "https://b.example.com/": () => new Response(null, { status: 403 })
+    });
+    expect((await httpCheck("https://a.example.com/", { fetcher })).throttled).toBe(true);
+    expect((await httpCheck("https://b.example.com/", { fetcher })).throttled).toBe(false);
+  });
+
+  it("marks network failures as unreachable", async () => {
+    const { fetcher } = fakeFetch({});
+    const r = await httpCheck("https://down.example.com/", { fetcher });
+    expect(r).toMatchObject({ reachable: false, throttled: false, status: null });
+  });
+});
+
+describe("Retry-After", () => {
+  it("parses seconds and HTTP dates, and caps at an hour", () => {
+    const now = Date.parse("2026-12-21T12:00:00Z");
+    expect(parseRetryAfter("30", now)).toBe(30);
+    expect(parseRetryAfter("Mon, 21 Dec 2026 12:02:00 GMT", now)).toBe(120);
+    expect(parseRetryAfter("86400", now)).toBe(3600);
+    expect(parseRetryAfter("soon", now)).toBeNull();
+    expect(parseRetryAfter(null, now)).toBeNull();
   });
 });
 

@@ -8,9 +8,16 @@
 //   progress and results back here over RPC.
 
 import { AIChatAgent, type OnChatMessageOptions } from "@cloudflare/ai-chat";
-import { callable } from "agents";
+import { callable, getCurrentAgent, type Connection, type ConnectionContext } from "agents";
 import { createAI } from "agents/models/ai-sdk";
-import { convertToModelMessages, pruneMessages, stepCountIs, streamText } from "ai";
+import {
+  convertToModelMessages,
+  createUIMessageStream,
+  createUIMessageStreamResponse,
+  pruneMessages,
+  stepCountIs,
+  streamText
+} from "ai";
 import {
   LIMITS,
   MODEL_ID,
@@ -18,17 +25,17 @@ import {
   type AlertMessage,
   type Incident,
   type IncidentReport,
-  type Monitor,
-  type MonitorStatus
+  type Monitor
 } from "../shared/types";
 import { httpCheck, type HttpCheckResult } from "./diagnostics";
+import { backoffMs, classify } from "./monitoring";
 import { chatSystemPrompt } from "./prompts";
+import { allow, ProbeLimitError } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
 import { createTools } from "./tools";
 import { normalizeTarget } from "./validate";
 import type { InvestigationParams } from "./workflow";
 
-const SLOW_MS = 2000;
 /** How many recent chat messages are sent to the model on each turn. */
 const CONTEXT_MESSAGES = 16;
 
@@ -44,9 +51,18 @@ function describeError(error: unknown): string {
   return (cause && cause !== msg ? `${msg} (${cause})` : msg).slice(0, 200);
 }
 
-export function classify(result: HttpCheckResult): MonitorStatus {
-  if (!result.ok) return "down";
-  return result.latencyMs >= SLOW_MS ? "degraded" : "up";
+/** A chat reply that doesn't come from the model, e.g. when a visitor is rate-limited. */
+function plainReply(text: string): Response {
+  const id = crypto.randomUUID();
+  return createUIMessageStreamResponse({
+    stream: createUIMessageStream({
+      execute: ({ writer }) => {
+        writer.write({ type: "text-start", id });
+        writer.write({ type: "text-delta", id, delta: text });
+        writer.write({ type: "text-end", id });
+      }
+    })
+  });
 }
 
 export class SreAgent extends AIChatAgent<Env, AgentState> {
@@ -69,6 +85,11 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       source TEXT NOT NULL
     )`;
     this.sql`CREATE INDEX IF NOT EXISTS idx_checks_url_ts ON checks (url, ts)`;
+    // Added after v1. Sessions created before it get the column on first use.
+    const cols = this.sql<{ name: string }>`SELECT name FROM pragma_table_info('checks')`;
+    if (!cols.some((c) => c.name === "throttled")) {
+      this.sql`ALTER TABLE checks ADD COLUMN throttled INTEGER NOT NULL DEFAULT 0`;
+    }
     this.sql`CREATE TABLE IF NOT EXISTS incident_reports (
       incident_id TEXT PRIMARY KEY,
       severity TEXT NOT NULL,
@@ -87,11 +108,29 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     await this.#syncMonitorSchedule();
   }
 
+  // Remember each connection's client IP for the per-visitor rate limits.
+  onConnect(connection: Connection, ctx: ConnectionContext) {
+    connection.setState({ ip: ctx.request.headers.get("cf-connecting-ip") ?? "local" });
+  }
+
+  /** Client IP of the WebSocket that triggered this call, or null for alarms and workflows. */
+  #callerIp(): string | null {
+    const state = getCurrentAgent().connection?.state as { ip?: string } | null | undefined;
+    return state?.ip ?? null;
+  }
+
   // -------------------------------------------------------------------------
   // Chat
   // -------------------------------------------------------------------------
 
   async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
+    const ip = this.#callerIp();
+    const limited = ip ? await allow(this.env, "ai", `ip:${ip}`) : null;
+    if (limited && !limited.ok) {
+      return plainReply(
+        `You're sending messages faster than this demo allows (${LIMITS.aiCallsPerMinute} a minute per visitor, to protect the shared Workers AI quota). Try again in ${limited.retryAfterSeconds} seconds.`
+      );
+    }
     const ai = createAI({ binding: this.env.AI });
 
     // Send only the recent turns, starting at a user message. Older turns
@@ -126,16 +165,38 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   // Check history (SQLite)
   // -------------------------------------------------------------------------
 
+  #recentChecks = new Map<string, HttpCheckResult>();
+
+  /**
+   * Every HTTP check from chat, monitors and the panel goes through here.
+   * A chat check can reuse a result from the last few seconds (the model
+   * sometimes asks twice), and every real probe counts against the app-wide
+   * per-host limit. Throws ProbeLimitError when that limit is reached.
+   */
+  async probe(url: string, { reuseRecent = false } = {}): Promise<HttpCheckResult & { reused?: boolean }> {
+    const cached = this.#recentChecks.get(url);
+    if (reuseRecent && cached && Date.now() - cached.checkedAt < LIMITS.checkCacheSeconds * 1000) {
+      return { ...cached, reused: true };
+    }
+    const host = new URL(url).hostname;
+    const limited = await allow(this.env, "host", host);
+    if (!limited.ok) throw new ProbeLimitError(host, limited.retryAfterSeconds);
+    const result = await httpCheck(url, { timeoutMs: 8000 });
+    this.#recentChecks.set(url, result);
+    if (this.#recentChecks.size > 50) this.#recentChecks.delete(this.#recentChecks.keys().next().value!);
+    return result;
+  }
+
   recordCheck(url: string, r: HttpCheckResult, source: "chat" | "monitor" | "manual") {
     this.#ensureTables();
-    this.sql`INSERT INTO checks (url, ts, ok, status, latency_ms, colo, error, source)
-      VALUES (${url}, ${r.checkedAt}, ${r.ok ? 1 : 0}, ${r.status}, ${r.latencyMs}, ${r.colo}, ${r.error ?? null}, ${source})`;
+    this.sql`INSERT INTO checks (url, ts, ok, status, latency_ms, colo, error, source, throttled)
+      VALUES (${url}, ${r.checkedAt}, ${r.ok ? 1 : 0}, ${r.status}, ${r.latencyMs}, ${r.colo}, ${r.error ?? null}, ${source}, ${r.throttled ? 1 : 0})`;
   }
 
   getCheckSummary(url: string, hours: number): CheckSummary {
     this.#ensureTables();
     const since = Date.now() - hours * 3_600_000;
-    const rows = this.sql<CheckRow>`SELECT ts, ok, status, latency_ms, colo, error
+    const rows = this.sql<CheckRow>`SELECT ts, ok, status, latency_ms, colo, error, throttled
       FROM checks WHERE url = ${url} AND ts >= ${since} ORDER BY ts DESC LIMIT 5000`;
     return summarizeChecks(rows, hours);
   }
@@ -145,7 +206,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   getRecentChecks(url: string, limit = 30) {
     this.#ensureTables();
     const n = Math.min(Math.max(1, Math.floor(limit)), 200);
-    return this.sql<CheckRow>`SELECT ts, ok, status, latency_ms, colo, error
+    return this.sql<CheckRow>`SELECT ts, ok, status, latency_ms, colo, error, throttled
       FROM checks WHERE url = ${url} ORDER BY ts DESC LIMIT ${n}`.reverse();
   }
 
@@ -190,15 +251,22 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       lastLatencyMs: null,
       lastColo: null,
       lastError: null,
-      consecutiveFailures: 0
+      consecutiveFailures: 0,
+      limitedStreak: 0,
+      backoffUntil: null
     };
     this.#setMonitors([...this.state.monitors, monitor]);
     await this.#syncMonitorSchedule();
 
     // Run the first check right away so the user gets a baseline immediately.
-    const result = await httpCheck(url, { timeoutMs: 8000 });
-    this.recordCheck(url, result, "monitor");
-    await this.#applyMonitorResult(monitor.id, result);
+    // If the per-host limit is reached, the scheduled check picks it up later.
+    try {
+      const result = await this.probe(url);
+      this.recordCheck(url, result, "monitor");
+      await this.#applyMonitorResult(monitor.id, result);
+    } catch (err) {
+      if (!(err instanceof ProbeLimitError)) throw err;
+    }
     return this.state.monitors.find((m) => m.id === monitor.id) ?? monitor;
   }
 
@@ -225,7 +293,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   async checkNow(monitorId: string): Promise<Monitor | null> {
     const monitor = this.state.monitors.find((m) => m.id === monitorId);
     if (!monitor) return null;
-    const result = await httpCheck(monitor.url, { timeoutMs: 8000 });
+    const result = await this.probe(monitor.url);
     this.recordCheck(monitor.url, result, "manual");
     await this.#applyMonitorResult(monitorId, result);
     return this.state.monitors.find((m) => m.id === monitorId) ?? null;
@@ -248,13 +316,24 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
 
     // A small tolerance keeps a 1-minute monitor from skipping a beat when
     // the alarm fires slightly early.
+    // Hosts that rate-limited us wait out their backoff before the next check.
     const due = live.filter(
-      (m) => m.lastCheckedAt === null || now - m.lastCheckedAt >= m.intervalMinutes * 60_000 - 15_000
+      (m) =>
+        (m.lastCheckedAt === null || now - m.lastCheckedAt >= m.intervalMinutes * 60_000 - 15_000) &&
+        (!m.backoffUntil || now >= m.backoffUntil - 15_000)
     );
     const results = await Promise.all(
-      due.map(async (m) => [m, await httpCheck(m.url, { timeoutMs: 8000 })] as const)
+      due.map(async (m) => {
+        try {
+          return [m, await this.probe(m.url)] as const;
+        } catch (err) {
+          if (err instanceof ProbeLimitError) return [m, null] as const; // try again next round
+          throw err;
+        }
+      })
     );
     for (const [m, result] of results) {
+      if (!result) continue;
       this.recordCheck(m.url, result, "monitor");
       await this.#applyMonitorResult(m.id, result);
     }
@@ -271,6 +350,40 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     if (!monitor) return;
 
     const status = classify(result);
+
+    // Rate-limited: the host is up, but we learned nothing else. Don't count
+    // it as a failure or a recovery. Back off so we stop adding to the load.
+    if (status === "limited") {
+      const streak = (monitor.limitedStreak ?? 0) + 1;
+      const wait = backoffMs(monitor.intervalMinutes, streak, result.retryAfterSeconds);
+      this.#setMonitors(
+        this.state.monitors.map((m) =>
+          m.id === monitorId
+            ? {
+                ...m,
+                lastCheckedAt: result.checkedAt,
+                lastStatus: status,
+                lastHttpStatus: result.status,
+                lastLatencyMs: result.latencyMs,
+                lastColo: result.colo,
+                lastError: null,
+                limitedStreak: streak,
+                backoffUntil: result.checkedAt + wait
+              }
+            : m
+        )
+      );
+      if (streak === 1) {
+        this.#alert({
+          type: "alert",
+          level: "warning",
+          title: `${monitor.url} is rate-limiting the monitor`,
+          detail: `HTTP ${result.status}: the site answered, so it's up. Checking less often (next in ${Math.round(wait / 60_000)} min) until it stops.`
+        });
+      }
+      return;
+    }
+
     const failures = status === "down" ? monitor.consecutiveFailures + 1 : 0;
     const wasDown = monitor.consecutiveFailures >= LIMITS.failuresBeforeIncident;
 
@@ -285,7 +398,9 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
               lastLatencyMs: result.latencyMs,
               lastColo: result.colo,
               lastError: result.error ?? null,
-              consecutiveFailures: failures
+              consecutiveFailures: failures,
+              limitedStreak: 0,
+              backoffUntil: null
             }
           : m
       )
@@ -356,6 +471,15 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     const target = normalizeTarget(rawUrl);
     if (!target.ok) throw new Error(target.reason);
     const url = target.url.toString();
+
+    // Visitors (not the monitor loop) are limited per IP across all their sessions.
+    const ip = this.#callerIp();
+    const limited = ip ? await allow(this.env, "investigation", `ip:${ip}`) : null;
+    if (limited && !limited.ok) {
+      throw new Error(
+        `You've started ${LIMITS.investigationsPerMinute} investigations in the last minute. Try again in ${limited.retryAfterSeconds} s.`
+      );
+    }
 
     const running = this.state.incidents.filter((i) => i.status === "investigating").length;
     if (running >= LIMITS.maxConcurrentInvestigations) {

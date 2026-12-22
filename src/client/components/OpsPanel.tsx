@@ -19,6 +19,7 @@ const STATUS_STYLE: Record<Monitor["lastStatus"], string> = {
   up: "bg-emerald-500",
   degraded: "bg-amber-400",
   down: "bg-red-500",
+  limited: "bg-violet-400",
   pending: "bg-zinc-500 animate-pulse"
 };
 
@@ -182,6 +183,12 @@ function MonitorRow({
         <span className="ml-auto">{ago(m.lastCheckedAt, now)}</span>
       </div>
       {m.lastError && <p className="mt-1 truncate text-xs text-red-400" title={m.lastError}>{m.lastError}</p>}
+      {m.lastStatus === "limited" && (
+        <p className="mt-1 text-xs text-violet-300">
+          Up, but the site is rate-limiting this monitor.
+          {m.backoffUntil && m.backoffUntil > now ? ` Next check in ${Math.max(1, Math.round((m.backoffUntil - now) / 60_000))} min.` : ""}
+        </p>
+      )}
       <Sparkline rows={history} />
       <div className="mt-2 flex gap-1.5">
         <SmallButton onClick={() => run(actions.checkNow(m.id))}>Check now</SmallButton>
@@ -208,7 +215,10 @@ function Sparkline({ rows }: { rows: CheckRow[] }) {
     <svg viewBox={`0 0 ${w} ${h}`} className="mt-2 h-7 w-full" preserveAspectRatio="none" aria-label="Latency history">
       <polyline points={points.join(" ")} fill="none" stroke="rgb(251 146 60 / 0.8)" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
       {rows.map((r, i) =>
-        r.ok ? null : <circle key={i} cx={i * step} cy={h - 4} r="2.5" fill="rgb(239 68 68)" />
+        r.ok ? null : (
+          // violet: rate-limited (the host answered), red: a real failure
+          <circle key={i} cx={i * step} cy={h - 4} r="2.5" fill={r.throttled ? "rgb(167 139 250)" : "rgb(239 68 68)"} />
+        )
       )}
     </svg>
   );
@@ -354,7 +364,8 @@ function HowItWorks() {
       <ul className="mt-2 list-disc space-y-1 pl-4 leading-relaxed">
         <li><b className="text-zinc-300">Llama 3.3 70B</b> on Workers AI picks and calls the diagnostic tools.</li>
         <li>Your session is a <b className="text-zinc-300">Durable Object</b> agent. Chat history, monitors, and incidents persist, and its SQLite stores check history.</li>
-        <li>Monitors run on the agent's <b className="text-zinc-300">scheduler</b> every 60s. Two consecutive failures open an incident.</li>
+        <li>Monitors run on the agent's <b className="text-zinc-300">scheduler</b> every 60s. Two consecutive failures open an incident. A site that rate-limits the monitor (HTTP 429) counts as up, and gets checked less often.</li>
+        <li>Voice questions are transcribed by <b className="text-zinc-300">Whisper</b> on Workers AI.</li>
         <li>Investigations are <b className="text-zinc-300">Workflows</b>: durable steps for DNS, spaced HTTP probes, the edge trace, a baseline comparison, and the LLM report.</li>
       </ul>
     </details>

@@ -13,6 +13,7 @@ import type { SreAgent } from "./agent";
 import { compactEvidence, fallbackReport, triage, type Evidence } from "./analysis";
 import { dnsLookup, edgeTrace, httpCheck, type HttpCheckResult } from "./diagnostics";
 import { REPORT_SYSTEM_PROMPT, reportUserPrompt } from "./prompts";
+import { allow } from "./ratelimit";
 import type { CheckSummary } from "./stats";
 
 export interface InvestigationParams {
@@ -67,9 +68,25 @@ export class IncidentWorkflow extends AgentWorkflow<
     } else {
       for (let i = 1; i <= PROBE_COUNT; i++) {
         await progress("probe", `HTTP probe ${i} of ${PROBE_COUNT}`, 0.15 + i * 0.15);
-        probes.push(
-          await step.do(`http probe ${i}`, STEP_RETRY, () => httpCheck(url, { timeoutMs: 10_000 }))
+        // Probes count against the app-wide per-host limit, like every other check.
+        const probe = await step.do(
+          `http probe ${i}`,
+          STEP_RETRY,
+          async (): Promise<HttpCheckResult | null> =>
+            (await allow(this.env, "host", hostname)).ok
+              ? httpCheck(url, { timeoutMs: 10_000 })
+              : null
         );
+        if (!probe) {
+          await progress("probe", `Stopped probing: this app's per-host check limit for ${hostname} is reached`, 0.6);
+          break;
+        }
+        probes.push(probe);
+        // The host asked us to slow down. More probes would only add to its load.
+        if (probe.throttled) {
+          await progress("probe", `${hostname} rate-limited the probe (HTTP ${probe.status}), so no more probes`, 0.6);
+          break;
+        }
         if (i < PROBE_COUNT) await step.sleep(`spacing before probe ${i + 1}`, "5 seconds");
       }
     }

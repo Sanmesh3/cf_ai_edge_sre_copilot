@@ -1,7 +1,9 @@
 // Types shared by the Worker and the React client. The client receives
 // `AgentState` over the agent's WebSocket whenever the server calls setState.
 
-export type MonitorStatus = "pending" | "up" | "degraded" | "down";
+// "limited": the host answered but rate-limited the probe (HTTP 429 or a bot
+// challenge). It is up, but the check measured nothing, so it never counts as a failure.
+export type MonitorStatus = "pending" | "up" | "degraded" | "down" | "limited";
 
 export interface Monitor {
   id: string;
@@ -17,6 +19,10 @@ export interface Monitor {
   lastColo: string | null;
   lastError: string | null;
   consecutiveFailures: number;
+  /** Rate-limited checks in a row. Each one doubles the wait before the next check. */
+  limitedStreak?: number;
+  /** While a host is rate-limiting us, don't check it again before this time. */
+  backoffUntil?: number | null;
 }
 
 export type Severity = "sev1" | "sev2" | "sev3";
@@ -79,7 +85,15 @@ export const LIMITS = {
   failuresBeforeIncident: 2,
   maxIncidents: 20,
   maxConcurrentInvestigations: 2,
-  checkRetentionDays: 7
+  checkRetentionDays: 7,
+  /** A chat check reuses a result for the same URL from the last few seconds. */
+  checkCacheSeconds: 15,
+  /** Voice recordings are capped client-side at 30 s; this is the server-side guard. */
+  maxAudioBytes: 2_000_000,
+  // These mirror the rate limiting bindings in wrangler.jsonc, for user-facing messages.
+  probesPerHostPerMinute: 30,
+  aiCallsPerMinute: 15,
+  investigationsPerMinute: 5
 } as const;
 
 export const MODEL_ID = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
