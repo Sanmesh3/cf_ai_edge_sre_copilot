@@ -4,9 +4,8 @@
 
 # Edge SRE Copilot
 
-An AI site reliability engineer that runs entirely on Cloudflare.<br />
-Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare's network, watches your endpoints,<br />
-and investigates outages with a durable Workflow that writes the incident report.
+<b>An AI site reliability engineer that runs entirely on Cloudflare.</b><br />
+Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare's network, watches your endpoints, and investigates outages with a durable Workflow that writes the incident report.
 
 <a href="https://cf-ai-edge-sre-copilot.bhosale-sanmesh.workers.dev"><img src="https://img.shields.io/badge/Live_demo-Open_the_app-F38020?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Live demo: open the app" /></a>
 
@@ -80,27 +79,26 @@ The side panel works without the LLM too: you can add a monitor, run a check, st
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     user(["You: chat or voice"])
     subgraph cf["Cloudflare"]
-        direction TB
-        worker["Worker<br/>static assets + agent routing"]
-        agent["SreAgent<br/>Durable Object, one per session"]
-        db[("SQLite<br/>checks, incident reports")]
-        wf["IncidentWorkflow<br/>Cloudflare Workflows"]
+        worker["Worker<br/>static assets + routing"]
+        agent["SreAgent<br/>Durable Object per session"]
+        db[("SQLite<br/>checks, reports")]
         llm["Workers AI<br/>Llama 3.3 70B"]
+        wf["IncidentWorkflow<br/>Cloudflare Workflows"]
     end
-    net["Public internet<br/>1.1.1.1 DNS over HTTPS, target hosts"]
+    net["Public internet<br/>1.1.1.1 DoH, target hosts"]
 
-    user <-->|"WebSocket: chat, state sync, alerts"| worker
+    user <-->|"WebSocket"| worker
     worker --> agent
     agent <--> db
-    agent <-->|"tool calling"| llm
-    agent -->|"runWorkflow"| wf
-    wf -->|"progress, report (RPC)"| agent
-    wf -->|"write report"| llm
-    agent -->|"health checks every 60 s"| net
-    wf -->|"DNS, probes, edge trace"| net
+    agent <-->|"tool calls"| llm
+    agent -->|"start"| wf
+    wf -->|"progress, report"| agent
+    wf -->|"report"| llm
+    agent -->|"checks"| net
+    wf -->|"probes"| net
 ```
 
 ### The chat agent
@@ -123,7 +121,7 @@ A single `scheduleEvery(60, "runMonitorChecks")` drives all monitors. Each monit
 
 ### Investigations
 
-Each step of `IncidentWorkflow` is a `step.do`, so its result is stored and the workflow resumes from the last finished step if the Worker restarts. Progress from each step shows up live in the Incidents panel.
+Each step of `IncidentWorkflow` is a `step.do`, so its result is stored and the workflow resumes from the last finished step if the Worker restarts. Progress from each step shows up live in the Incidents panel. HTTP probes are skipped when DNS returns NXDOMAIN or SERVFAIL.
 
 ```mermaid
 sequenceDiagram
@@ -131,19 +129,19 @@ sequenceDiagram
     actor You
     participant A as SreAgent
     participant W as IncidentWorkflow
-    participant N as DNS and target host
+    participant N as Internet
     participant L as Llama 3.3
-    You->>A: Investigate shop.example.com, customers say it's down
-    A->>W: runWorkflow(url, symptom)
-    W->>N: Resolve A, AAAA and CNAME via 1.1.1.1
-    W->>N: 3 HTTP probes, 5 s apart (skipped on NXDOMAIN or SERVFAIL)
-    W->>N: Read /cdn-cgi/trace
-    W->>A: Fetch the 24 h baseline from SQLite (RPC)
-    Note over W: Rule-based triage sets severity and category
-    W->>L: Evidence and triage result
-    L-->>W: Markdown incident report
-    W->>A: completeInvestigation (RPC)
-    A-->>You: Alert, plus the report in the Incidents panel
+    You->>A: "shop.example.com is down"
+    A->>W: runWorkflow
+    W->>N: DNS via 1.1.1.1
+    W->>N: 3 HTTP probes, 5 s apart
+    W->>N: /cdn-cgi/trace
+    W->>A: 24 h baseline (RPC)
+    Note over W: Rule-based triage
+    W->>L: Evidence + triage
+    L-->>W: Report
+    W->>A: Save report (RPC)
+    A-->>You: Alert + report
 ```
 
 Triage (`src/server/analysis.ts`) sorts each case into DNS failure, unreachable host, Cloudflare 52x origin error (each code explained), other 5xx, 4xx, flapping, latency regression against the baseline, or healthy. If the LLM call fails, a rule-based report is saved instead, so an investigation never ends empty.
