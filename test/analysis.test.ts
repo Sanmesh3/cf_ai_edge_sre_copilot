@@ -25,7 +25,6 @@ const probe = (status: number | null, latencyMs = 100, error?: string): HttpChec
   headers: {},
   cfRay: "abc-SJC",
   colo: "SJC",
-  servedByCloudflare: true,
   checkedAt: 0,
   ...(error ? { error } : {})
 });

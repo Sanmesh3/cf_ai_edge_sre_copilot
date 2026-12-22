@@ -76,7 +76,7 @@ describe("httpCheck", () => {
     expect(r.finalUrl).toBe("https://www.example.com/");
     expect(r.redirects).toEqual([{ url: "https://example.com/", status: 301 }]);
     expect(r.colo).toBe("SJC");
-    expect(r.servedByCloudflare).toBe(true);
+    expect(r.headers.server).toBeUndefined();
     expect(r.headers["cf-cache-status"]).toBe("HIT");
   });
 

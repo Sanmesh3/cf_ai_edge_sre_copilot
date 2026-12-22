@@ -93,8 +93,8 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={onKeyDown}
             rows={1}
-            placeholder={speech.listening ? "Listening…" : "Ask about a host, or describe an incident…"}
-            className="max-h-40 min-h-9 flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+            placeholder={speech.listening ? "Listening…" : "Ask about a host…"}
+            className="max-h-40 min-h-9 min-w-0 flex-1 resize-none bg-transparent px-2 py-1.5 text-base sm:text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />
           {speech.supported && (
             <button

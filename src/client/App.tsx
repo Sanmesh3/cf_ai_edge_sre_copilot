@@ -75,17 +75,17 @@ function Session({ sessionId, onNewSession }: { sessionId: string; onNewSession:
 
   return (
     <div className="flex h-dvh flex-col">
-      <header className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3 sm:px-6">
+      <header className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3 sm:gap-3 sm:px-6">
         <div className="flex size-8 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
           <PulseIcon size={18} />
         </div>
         <div className="min-w-0">
-          <h1 className="text-sm font-semibold text-zinc-100">Edge SRE Copilot</h1>
+          <h1 className="truncate text-sm font-semibold text-zinc-100">Edge SRE Copilot</h1>
           <p className="hidden truncate text-xs text-zinc-500 sm:block">
             Llama 3.3 on Workers AI · Agents SDK · Durable Objects · Workflows
           </p>
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           <span
             className={cx(
               "flex items-center gap-1.5 rounded-full px-2 py-1 text-xs",
@@ -94,17 +94,17 @@ function Session({ sessionId, onNewSession }: { sessionId: string; onNewSession:
             title={`Session ${sessionId}`}
           >
             <span className={cx("size-1.5 rounded-full", connected ? "bg-emerald-400" : "bg-zinc-600")} />
-            {connected ? "connected" : "connecting…"}
+            <span className="hidden sm:inline">{connected ? "connected" : "connecting…"}</span>
           </span>
           <button
             onClick={clearHistory}
-            className="rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
+            className="whitespace-nowrap rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
           >
-            Clear chat
+            Clear<span className="hidden sm:inline"> chat</span>
           </button>
           <button
             onClick={onNewSession}
-            className="rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
+            className="whitespace-nowrap rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
             title="Start over with a fresh agent (new Durable Object)"
           >
             New session
@@ -130,7 +130,7 @@ function Session({ sessionId, onNewSession }: { sessionId: string; onNewSession:
         <OpsPanel state={agent.state} actions={actions} onError={onError} />
       </main>
 
-      <div className="pointer-events-none fixed right-4 bottom-20 z-40 flex w-80 flex-col gap-2">
+      <div className="pointer-events-none fixed right-4 bottom-20 z-40 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
         {toasts.map((t) => (
           <div
             key={t.id}

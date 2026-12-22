@@ -145,15 +145,19 @@ export interface HttpCheckResult {
   /** A curated subset of response headers that matter for triage. */
   headers: Record<string, string>;
   cfRay: string | null;
-  /** IATA code of the Cloudflare data center that served the request, from cf-ray. */
+  /**
+   * IATA code of the Cloudflare data center the probe ran from, read from cf-ray.
+   * A Worker's fetch() response carries Cloudflare's own cf-ray, server and
+   * cf-cache-status headers even when the target isn't on Cloudflare, so this
+   * says nothing about the target. edgeTrace is the check for that.
+   */
   colo: string | null;
-  servedByCloudflare: boolean;
   checkedAt: number;
   error?: string;
 }
 
+// "server" is left out: on a Worker subrequest it always reads "cloudflare".
 const INTERESTING_HEADERS = [
-  "server",
   "content-type",
   "cache-control",
   "cf-cache-status",
@@ -191,7 +195,6 @@ export async function httpCheck(
     headers: {},
     cfRay: null,
     colo: null,
-    servedByCloudflare: false,
     checkedAt: started,
     error
   });
@@ -232,7 +235,6 @@ export async function httpCheck(
         headers,
         cfRay,
         colo: coloFromRay(cfRay),
-        servedByCloudflare: cfRay !== null || headers.server?.toLowerCase() === "cloudflare",
         checkedAt: started
       };
     }

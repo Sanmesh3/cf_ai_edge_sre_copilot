@@ -50,7 +50,7 @@ export function createTools(agent: SreAgent) {
 
     http_check: tool({
       description:
-        "Send an HTTP GET to a URL from Cloudflare's edge and report the status code, latency, redirect chain, key headers, and which Cloudflare data center (colo) served it.",
+        "Send an HTTP GET to a URL from Cloudflare's network and report the status code, latency, redirect chain and key headers. probedFrom is the Cloudflare data center that ran the check. This check can't tell whether the site is behind Cloudflare; use edge_trace for that.",
       inputSchema: z.object({
         url: z.string().describe("URL or hostname, e.g. https://example.com/health")
       }),
@@ -59,6 +59,8 @@ export function createTools(agent: SreAgent) {
         if (!target.ok) return { error: target.reason };
         const result = await httpCheck(target.url.toString());
         agent.recordCheck(target.url.toString(), result, "chat");
+        // Cloudflare adds cf-cache-status to every Worker subrequest, so it would mislead here.
+        const { "cf-cache-status": _cache, ...headers } = result.headers;
         return {
           url: result.url,
           finalUrl: result.finalUrl,
@@ -66,10 +68,8 @@ export function createTools(agent: SreAgent) {
           status: result.status,
           latencyMs: result.latencyMs,
           redirects: result.redirects,
-          colo: result.colo,
-          cfRay: result.cfRay,
-          servedByCloudflare: result.servedByCloudflare,
-          headers: result.headers,
+          probedFrom: result.colo,
+          headers,
           ...(result.error ? { error: result.error } : {})
         };
       }

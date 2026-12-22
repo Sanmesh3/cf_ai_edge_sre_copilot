@@ -30,7 +30,7 @@ function describeOutput(name: string, o: Json): { text: string; tone: "ok" | "ba
     }
     case "http_check":
       return {
-        text: `HTTP ${o.status} · ${o.latencyMs} ms${o.colo ? ` · ${o.colo}` : ""}`,
+        text: `HTTP ${o.status} · ${o.latencyMs} ms${o.probedFrom ? ` · from ${o.probedFrom}` : ""}`,
         tone: o.ok ? "ok" : "bad"
       };
     case "edge_trace":

@@ -93,3 +93,15 @@ Claude ran `brew unlink git`, so new shells use Apple's git 2.50 instead of Home
 - One fix came out of it: the reports sometimes named JSON fields ("`cloudflareProxied` is false"). The report prompt now asks for plain wording, and the next report used it.
 
 Voice input wasn't tested this way, since it needs a real microphone.
+
+### Prompt 8
+
+> Is the project complete? Do you need to add or fix anything? What link should I submit to them, GitHub or app live link?
+
+Claude ran one more round of checks on the live site. It found three problems and fixed them:
+
+- **Phone layout.** At 390px wide, the side panel took about 60% of the screen, the header buttons wrapped, and the input placeholder was cut off. Inputs used 14px text, which makes iPhone Safari zoom in on tap. The panel is now capped at 35% of the screen height below 1024px, the header is shorter on small screens, and inputs use 16px text on phones.
+- **Capability and out-of-scope questions.** I had tried "List hosts" and "What task can you perform?" on the live app myself. The first got a dead-end refusal. The second ran a pointless DNS lookup of example.com, then listed the tool descriptions. The chat prompt now describes the app's abilities in plain words, answers questions about the session from its state without running tools, and follows any "I can't do that" with the closest check it can run.
+- **A wrong "served by Cloudflare".** The live app said github.com was served by Cloudflare. A Worker's `fetch()` response carries Cloudflare's own `server`, `cf-ray` and `cf-cache-status` headers whatever the target is; google.com showed the same thing. The HTTP check now only reports which data center ran the probe, the edge trace alone decides whether a host is proxied, and reports include cache status only for proxied hosts.
+
+After redeploying, Claude retested all three on the live site at phone width. github.com came back as "Not behind Cloudflare" in both the chat answer and the investigation report.

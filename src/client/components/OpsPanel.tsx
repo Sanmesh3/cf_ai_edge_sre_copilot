@@ -45,7 +45,7 @@ export function OpsPanel({
   const run = (p: Promise<unknown>) => p.catch((e: Error) => onError(e.message));
 
   return (
-    <aside className="flex min-h-0 flex-col gap-6 overflow-y-auto border-t border-zinc-800 bg-zinc-950 px-4 py-5 lg:w-[400px] lg:border-t-0 lg:border-l">
+    <aside className="flex min-h-0 flex-col gap-6 max-h-[35dvh] shrink-0 overflow-y-auto border-t border-zinc-800 bg-zinc-950 px-4 py-5 lg:max-h-none lg:w-[400px] lg:border-t-0 lg:border-l">
       <section>
         <PanelHeader title="Watched endpoints" count={`${monitors.length}/${LIMITS.maxMonitors}`} />
         <AddMonitor disabled={monitors.length >= LIMITS.maxMonitors} onAdd={(u, i) => run(actions.addMonitor(u, i))} />
@@ -116,14 +116,14 @@ function AddMonitor({ disabled, onAdd }: { disabled: boolean; onAdd: (url: strin
         value={url}
         onChange={(e) => setUrl(e.target.value)}
         disabled={disabled}
-        placeholder={disabled ? "Monitor limit reached" : "https://api.example.com/health"}
-        className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-zinc-600 focus:outline-none disabled:opacity-50"
+        placeholder={disabled ? "Monitor limit reached" : "api.example.com/health"}
+        className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-base text-zinc-200 placeholder:text-zinc-600 sm:text-xs focus:border-zinc-600 focus:outline-none disabled:opacity-50"
       />
       <select
         value={interval}
         onChange={(e) => setIntervalMinutes(Number(e.target.value))}
         disabled={disabled}
-        className="rounded-md border border-zinc-800 bg-zinc-900 px-1.5 text-xs text-zinc-300 focus:outline-none"
+        className="rounded-md border border-zinc-800 bg-zinc-900 px-1.5 text-base text-zinc-300 focus:outline-none sm:text-xs"
         aria-label="Check interval"
       >
         {[1, 2, 5, 15, 30, 60].map((n) => (
@@ -295,7 +295,7 @@ function ReportModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
       <div
-        className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl"
+        className="max-h-[85dvh] w-full max-w-2xl overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950 p-4 sm:p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-start gap-3">

@@ -58,7 +58,7 @@ Browser (React)                      Cloudflare
 | Tool | What it does |
 | --- | --- |
 | `dns_lookup` | Resolves a record type through 1.1.1.1 (DNS over HTTPS). Returns the rcode, answers with TTLs, and whether DNSSEC validated. |
-| `http_check` | GETs a URL from the Worker, following up to 5 redirects. Returns status, latency, key headers, the `cf-ray` ID and the colo that served it. |
+| `http_check` | GETs a URL from the Worker, following up to 5 redirects. Returns status, latency, key headers and the colo the probe ran from. |
 | `edge_trace` | Reads `/cdn-cgi/trace` to tell whether a host is proxied by Cloudflare, and with which colo, HTTP version and TLS version. |
 | `watch_endpoint` / `unwatch_endpoint` | Adds or removes a monitor. |
 | `check_history` | Uptime, p50/p95 latency, failure count and colos from SQLite. |
@@ -115,6 +115,7 @@ npm run deploy      # vite build && wrangler deploy
 - Limits per session: 5 monitors, 1 to 60 minute intervals, monitors expire after 24 hours, at most 2 investigations at once, 20 incidents kept, and 7 days of check history.
 - Sessions are a random ID stored in `localStorage` that names the Durable Object. There's no login, so anyone who has the ID could connect to that session. That's fine for a demo. A real deployment would put Cloudflare Access or proper auth in front.
 - All measurements come from the colo the Worker runs in, not from a global probe network. The colo is reported with every check so you know where a measurement came from.
+- A Worker's `fetch()` response carries Cloudflare's own `server: cloudflare`, `cf-ray` and `cf-cache-status` headers even when the target isn't on Cloudflare. I found this when the live app called github.com and google.com "served by Cloudflare". So the HTTP check only reports where the probe ran, and `edge_trace` alone decides whether a host is proxied. Reports include cache status only for proxied hosts.
 
 ## Project layout
 

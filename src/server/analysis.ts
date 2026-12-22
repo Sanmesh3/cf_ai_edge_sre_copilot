@@ -122,7 +122,7 @@ export function triage(e: Evidence): Finding {
   const statuses = probes.map((p) => p.status ?? "error").join(", ");
   signals.push(`HTTP probes (${probes.length}): ${statuses}`);
   const colos = [...new Set(probes.map((p) => p.colo).filter(Boolean))];
-  if (colos.length) signals.push(`Served from colo(s): ${colos.join(", ")}`);
+  if (colos.length) signals.push(`Probed from colo(s): ${colos.join(", ")}`);
 
   if (failed.length === probes.length && probes.length > 0) {
     if (errored.length === probes.length) {
@@ -262,10 +262,10 @@ export function compactEvidence(e: Evidence) {
     probes: e.probes.map((p) => ({
       status: p.status,
       latencyMs: p.latencyMs,
-      colo: p.colo,
+      probedFrom: p.colo,
       redirects: p.redirects.length,
-      cfCacheStatus: p.headers["cf-cache-status"] ?? null,
-      server: p.headers.server ?? null,
+      // Only meaningful when the host is behind Cloudflare; Worker subrequests always carry one.
+      ...(e.trace.proxied ? { cfCacheStatus: p.headers["cf-cache-status"] ?? null } : {}),
       error: p.error ?? null
     })),
     cloudflareProxied: e.trace.proxied,
