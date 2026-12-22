@@ -69,6 +69,7 @@ A numbered list of 3 to 5 concrete actions, most urgent first, with commands whe
 
 Rules:
 - Use only facts in the evidence. Don't invent metrics, timestamps, or log lines.
+- Describe the evidence in plain words. Don't mention JSON field names (write "not proxied by Cloudflare", not "cloudflareProxied is false").
 - If the preliminary finding is "healthy", say clearly that the symptom didn't reproduce from the edge and suggest how to narrow it down.
 - Keep it under 350 words. No preamble before the first heading.`;
 

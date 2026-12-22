@@ -2,6 +2,10 @@
 
 An SRE assistant that runs entirely on Cloudflare. You chat with it, typed or by voice. It runs DNS and HTTP checks from Cloudflare's network, watches endpoints on a schedule, and when something breaks it runs a multi-step investigation as a Cloudflare Workflow and writes an incident report with Llama 3.3.
 
+Live demo: https://cf-ai-edge-sre-copilot.bhosale-sanmesh.workers.dev
+
+Each browser gets its own session. Use "New session" in the header to start over with an empty agent.
+
 I built it for the optional assignment in Cloudflare's Systems Reliability Engineer (Edge) application. I picked an SRE tool over a general chatbot because that's the job: find out quickly whether a problem is DNS, the network, the origin, or nothing at all, and write it down.
 
 ## How it covers the assignment

@@ -81,3 +81,15 @@ fatal: protocol error: unexpected '000000000000000000000000000000000000000000000
 ```
 
 Claude saw that the null ID in the error was 64 characters, the length of a SHA-256 hash, and confirmed that GitHub had created the repo with `object-format=sha256`. My default git (2.26) only supports SHA-1. Claude re-created the unpushed commit in a SHA-256 repository using Apple's git 2.50 (`/usr/bin/git`) and pushed it.
+
+### Prompt 7
+
+> You fix it for good. Yes, deploy the app and test everything again in live environment.
+
+Claude ran `brew unlink git`, so new shells use Apple's git 2.50 instead of Homebrew's 2.26 (`brew link git` reverses it). Then it deployed with `npm run deploy` and tested the live site:
+
+- From a script over the agent's WebSocket: monitor creation and the 60-second scheduled check, rejection of a private IP, the limit of 2 concurrent investigations, and two investigation Workflows running in parallel in production. Both reports were written by Llama 3.3.
+- In the browser: the example prompts, a monitor on a 404 page that opened an investigation by itself after 2 failed checks, a page reload (chat, monitors and incidents all persisted), asking about a finished report in chat, and "New session" starting empty.
+- One fix came out of it: the reports sometimes named JSON fields ("`cloudflareProxied` is false"). The report prompt now asks for plain wording, and the next report used it.
+
+Voice input wasn't tested this way, since it needs a real microphone.
