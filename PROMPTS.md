@@ -105,3 +105,13 @@ Claude ran one more round of checks on the live site. It found three problems an
 - A wrong "served by Cloudflare": The live app said github.com was served by Cloudflare. A Worker's `fetch()` response carries Cloudflare's own `server`, `cf-ray` and `cf-cache-status` headers whatever the target is; google.com showed the same thing. The HTTP check now only reports which data center ran the probe, the edge trace alone decides whether a host is proxied, and reports include cache status only for proxied hosts.
 
 After redeploying, Claude retested all three on the live site at phone width. github.com came back as "Not behind Cloudflare" in both the chat answer and the investigation report.
+
+### Prompt 9
+
+> Remove Claude from contributors on GitHub page, add some description on About section of GitHub page. The readme should be polished and visually appealing.
+
+GitHub listed Claude as a contributor because every commit ended with a `Co-Authored-By: Claude` trailer. Claude removed those trailers from all commits with `git filter-branch` and force-pushed the rewritten history; the code itself didn't change. How I used AI is still documented here and in the README.
+
+For the About section, Claude added a description, the live demo link and topics through my GitHub session in Chrome.
+
+The README now has a header with the app icon, badges and a live demo button. It also has screenshots of the desktop, phone and report views, Mermaid diagrams for the architecture and the investigation flow, tables for the example prompts and scripts, and a collapsible project layout. While taking the phone screenshot, Claude saw the "Start investigation" card's status text run past the card's edge, and fixed the card so long summaries truncate.
