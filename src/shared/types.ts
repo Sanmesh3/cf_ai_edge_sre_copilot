@@ -121,7 +121,11 @@ export const LIMITS = {
   reservedForMonitorsPerSite: 20,
   probesPerVisitorPerMinute: 30,
   aiCallsPerMinute: 30,
-  aiCallsPerDay: 1500,
+  /**
+   * For the whole app. Workers AI's free plan gives 10,000 neurons per UTC day,
+   * and a typical call here uses about 100 (3,000 tokens in, 100 out).
+   */
+  aiCallsPerDay: 90,
   investigationsPerMinute: 5,
   newMonitorsPerDay: 30,
   autoInvestigationsPerDay: 20

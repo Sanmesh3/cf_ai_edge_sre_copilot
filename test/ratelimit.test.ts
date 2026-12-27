@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { allow, clientIp, guardHost, guardModelCall, limitFor, ProbeLimitError, RULES, visitorKey } from "../src/server/ratelimit";
+import { allow, clientIp, DailyBudgetError, guardHost, guardModelCall, limitFor, ProbeLimitError, RULES, visitorKey } from "../src/server/ratelimit";
 import { LIMITS } from "../src/shared/types";
 import { limiterNamespace, memoryStorage, newLimiter } from "./helpers";
 
@@ -173,7 +173,18 @@ describe("guardModelCall", () => {
   it("stops everyone once the day's budget is used, whoever used it", async () => {
     const env = { RATE_LIMITER: limiterNamespace().ns } as Env;
     for (let i = 0; i < LIMITS.aiCallsPerDay; i++) await guardModelCall(env, `v${i}`);
-    await expect(guardModelCall(env, "new")).rejects.toThrow(/budget for the day/);
-    await expect(guardModelCall(env, null)).rejects.toThrow(/budget for the day/);
+    await expect(guardModelCall(env, "new")).rejects.toThrow(/back at 00:00 UTC/);
+    await expect(guardModelCall(env, null)).rejects.toThrow(/back at 00:00 UTC/);
+    // Cloudflare's quota resets at midnight UTC, so this one does too.
+    vi.setSystemTime(Math.ceil((T0 + 1) / 86_400_000) * 86_400_000);
+    await expect(guardModelCall(env, null)).resolves.toBeUndefined();
+  });
+
+  it("says how long until the quota is back", () => {
+    const at = (time: string) => new DailyBudgetError(Date.parse(`2026-12-27T${time}Z`));
+    expect(at("08:48:00").message).toContain("in about 15 hours");
+    expect(at("22:50:00").message).toContain("in about 1 hour.");
+    expect(at("23:50:00").message).toContain("in less than an hour");
+    expect(at("23:50:00").retryAfterSeconds).toBe(600);
   });
 });

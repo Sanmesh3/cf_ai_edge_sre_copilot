@@ -4,7 +4,7 @@
 // depends on the browser vendor's own speech service.
 
 import { LIMITS } from "../shared/types";
-import { clientIp, guardModelCall, LimitError } from "./ratelimit";
+import { clientIp, DailyBudgetError, guardModelCall, isQuotaError, LimitError } from "./ratelimit";
 
 export const STT_MODEL = "@cf/openai/whisper-large-v3-turbo";
 
@@ -16,6 +16,7 @@ const TOO_LONG = "That recording is too long. Keep voice questions under 30 seco
 export async function transcribe(request: Request, env: Env): Promise<Response> {
   const fail = (status: number, error: string, headers?: HeadersInit) =>
     Response.json({ error }, { status, headers });
+  const overLimit = (err: LimitError) => fail(429, err.message, { "retry-after": String(err.retryAfterSeconds) });
 
   if (request.method !== "POST") return fail(405, "Use POST.");
 
@@ -31,7 +32,7 @@ export async function transcribe(request: Request, env: Env): Promise<Response> 
   try {
     await guardModelCall(env, clientIp(request));
   } catch (err) {
-    if (err instanceof LimitError) return fail(429, err.message, { "retry-after": String(err.retryAfterSeconds) });
+    if (err instanceof LimitError) return overLimit(err);
     throw err;
   }
 
@@ -52,6 +53,7 @@ export async function transcribe(request: Request, env: Env): Promise<Response> 
     return Response.json({ text: (out.text ?? "").trim() });
   } catch (err) {
     console.error("transcription failed", err);
+    if (isQuotaError(err)) return overLimit(new DailyBudgetError());
     return fail(502, "Transcription failed. Try again, or type your question.");
   }
 }

@@ -32,7 +32,16 @@ import { edgeTrace, httpCheck, type HttpCheckResult, type TraceResult } from "./
 import { applyCheck, findMonitors, isDue, namesOtherHost, outageAction, RecentResults } from "./monitoring";
 import { fitContext } from "./context";
 import { chatSystemPrompt } from "./prompts";
-import { allow, guardHost, guardModelCall, guardVisitorProbe, LimitError, visitorKey } from "./ratelimit";
+import {
+  allow,
+  DailyBudgetError,
+  guardHost,
+  guardModelCall,
+  guardVisitorProbe,
+  isQuotaError,
+  LimitError,
+  visitorKey
+} from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
 import { BrokenToolCallError, llamaToolCalls } from "./toolcalls";
 import { createTools } from "./tools";
@@ -220,6 +229,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       onError: (error) => {
         if (error instanceof LimitError || error instanceof BrokenToolCallError) return error.message;
         console.error("chat stream error", error);
+        if (isQuotaError(error)) return new DailyBudgetError().message;
         return `The model call failed: ${describeError(error)}`;
       }
     });

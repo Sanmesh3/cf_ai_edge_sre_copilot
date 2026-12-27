@@ -8,7 +8,7 @@
 //   probe          key: visitor. Checks one visitor asks for, on any host.
 //   ai             key: visitor. Every Workers AI call: each step of a chat
 //                  reply, and each voice transcription.
-//   aiDaily        one key. Every Workers AI call by anyone, reports included.
+//   aiDaily        key: the UTC date, which is when Workers AI's own quota resets. Every Workers AI call by anyone, reports included.
 //   investigation  key: visitor. Investigations started by hand or in chat.
 //   monitor        key: visitor. New monitors.
 //   autoInvestigation  key: the visitor who added the monitor.
@@ -129,6 +129,25 @@ export class LimitError extends Error {
   }
 }
 
+/** The day's Workers AI budget is used up: this app's cap, or the account's own quota. */
+export class DailyBudgetError extends LimitError {
+  name = "DailyBudgetError";
+  constructor(now = Date.now()) {
+    const seconds = Math.ceil((DAY * 1000 - (now % (DAY * 1000))) / 1000);
+    const hours = Math.round(seconds / 3600);
+    const wait = hours < 1 ? "in less than an hour" : `in about ${hours} ${hours === 1 ? "hour" : "hours"}`;
+    super(
+      `This demo has used its free AI quota for today. Chat and voice are back at 00:00 UTC, ${wait}. Until then, the monitors and investigations in the side panel still work.`,
+      seconds
+    );
+  }
+}
+
+/** Whether Workers AI refused a call because the account's daily quota is used up. */
+export function isQuotaError(err: unknown): boolean {
+  return err instanceof Error && /daily free allocation|\bneurons\b/i.test(err.message);
+}
+
 /** Counts one Workers AI call, or throws LimitError. `visitor` is null when no visitor asked for it. */
 export async function guardModelCall(env: Env, visitor: string | null): Promise<void> {
   if (visitor) {
@@ -140,13 +159,8 @@ export async function guardModelCall(env: Env, visitor: string | null): Promise<
       );
     }
   }
-  const all = await allow(env, "aiDaily", "all");
-  if (!all.ok) {
-    throw new LimitError(
-      `This demo has used its Workers AI budget for the day. Monitors and investigations still work. Try chat again in ${waitText(all.retryAfterSeconds)}.`,
-      all.retryAfterSeconds
-    );
-  }
+  const today = new Date().toISOString().slice(0, 10);
+  if (!(await allow(env, "aiDaily", today)).ok) throw new DailyBudgetError();
 }
 
 /** Counts one check a visitor asked for, on any host, or throws LimitError. */

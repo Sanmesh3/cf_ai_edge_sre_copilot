@@ -135,6 +135,18 @@ describe("POST /api/transcribe", () => {
     expect(((await res.json()) as { error: string }).error).toMatch(/type your question/);
   });
 
+  it("says when voice is back if the account's daily quota is used up", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { env } = setup(async () => {
+      throw new Error("AiError: you have used up your daily free allocation of 10,000 neurons, please upgrade");
+    });
+    const res = await transcribe(post(), env);
+    expect(res.status).toBe(429);
+    const { error } = (await res.json()) as { error: string };
+    expect(error).toContain("back at 00:00 UTC");
+    expect(error).not.toMatch(/neurons|upgrade/);
+  });
+
   it("returns empty text when Whisper heard no words", async () => {
     const { env } = setup(async () => ({}));
     expect(await (await transcribe(post(), env)).json()).toEqual({ text: "" });

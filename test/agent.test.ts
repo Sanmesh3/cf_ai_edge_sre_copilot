@@ -579,4 +579,18 @@ describe("chat", () => {
   it("passes ordinary JSON-looking answers through unchanged", async () => {
     expect((await says('{"status": 200}')).text).toBe('{"status": 200}');
   });
+
+  it("says when chat is back if the account's daily quota is used up", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    model.current = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new Error("AiError: you have used up your daily free allocation of 10,000 neurons, please upgrade");
+      }
+    });
+    const { agent } = setup();
+    agent.messages = [{ id: "1", role: "user", parts: [{ type: "text", text: "is it up?" }] }];
+    const text = await (await agent.onChatMessage(null)).text();
+    expect(text).toContain("back at 00:00 UTC");
+    expect(text).not.toMatch(/neurons|upgrade/);
+  });
 });
