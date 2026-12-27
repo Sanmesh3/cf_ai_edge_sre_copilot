@@ -16,7 +16,8 @@ import {
   createUIMessageStreamResponse,
   pruneMessages,
   stepCountIs,
-  streamText
+  streamText,
+  wrapLanguageModel
 } from "ai";
 import {
   LIMITS,
@@ -33,6 +34,7 @@ import { fitContext } from "./context";
 import { chatSystemPrompt } from "./prompts";
 import { allow, guardHost, guardModelCall, guardVisitorProbe, LimitError, visitorKey } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
+import { BrokenToolCallError, llamaToolCalls } from "./toolcalls";
 import { createTools } from "./tools";
 import { userTarget } from "./validate";
 import type { InvestigationParams } from "./workflow";
@@ -193,7 +195,10 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     const recent = fitContext(this.messages, CONTEXT_MESSAGES);
 
     const result = streamText({
-      model: ai(MODEL_ID, { sessionAffinity: this.sessionAffinity }),
+      model: wrapLanguageModel({
+        model: ai(MODEL_ID, { sessionAffinity: this.sessionAffinity }),
+        middleware: llamaToolCalls
+      }),
       system: chatSystemPrompt(this.state, new Date()),
       messages: pruneMessages({
         messages: await convertToModelMessages(recent),
@@ -213,7 +218,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     return result.toUIMessageStreamResponse({
       // Send the client a readable reason instead of a generic failure.
       onError: (error) => {
-        if (error instanceof LimitError) return error.message;
+        if (error instanceof LimitError || error instanceof BrokenToolCallError) return error.message;
         console.error("chat stream error", error);
         return `The model call failed: ${describeError(error)}`;
       }

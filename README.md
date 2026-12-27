@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-196_passing-2EA44F?logo=vitest&logoColor=white" alt="196 tests passing" />
+<img src="https://img.shields.io/badge/tests-215_passing-2EA44F?logo=vitest&logoColor=white" alt="215 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Rate limiting](#rate-limiting) · [Run it locally](#run-it-locally) · [Design notes](#design-notes)
 
@@ -232,7 +232,7 @@ To try it without `wrangler login`, run `OFFLINE=1 npm run dev`. It still needs 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 196 unit tests |
+| `npm test` | 215 unit tests |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 
@@ -252,6 +252,10 @@ Durable step storage, scheduling and the model's answers only exist on Cloudflar
 - **One vantage point.** All measurements come from the colo the agent or workflow runs in, not from a global probe network, so "down" means down from there. Each check that gets a response reports its colo. One that gets none can't.
 - **Cloudflare writes some of the headers and errors itself.** A Worker's `fetch()` response carries `server: cloudflare` and `cf-ray` even when the target isn't on Cloudflare. I found this when the live app called github.com and google.com "served by Cloudflare", so `edge_trace` alone decides whether a host is proxied, and a failed trace means "unknown", not "no". The same goes for HTTP 520 to 530: an expired certificate on any site shows up as a 526, so the report only talks about an origin behind Cloudflare when the trace says there is one.
 - **Latency covers the site's own requests**, not the rate limiter calls between them. Checks also skip caches, since a cached copy would hide an outage.
+
+**The model**
+
+- **Llama sometimes writes its tool calls as text.** On Workers AI it often answered a prompt that needs several checks with the calls as JSON in the reply, so no check ran. The chat holds back a reply that starts like that and runs the calls it contains. A broken one becomes a short error with a retry button. Some backends also refuse a history where one turn made several calls, so earlier calls are sent back one at a time.
 
 **Safety**
 
@@ -281,6 +285,7 @@ src/
     agent.ts        SreAgent: chat, state, SQLite, scheduler, workflow callbacks
     workflow.ts     IncidentWorkflow
     tools.ts        tool definitions for the LLM
+    toolcalls.ts    runs tool calls that Llama writes as text
     diagnostics.ts  DNS over HTTPS, HTTP check, edge trace
     analysis.ts     triage rules and fallback report
     monitoring.ts   monitor status and state changes, backoff, HTTP verdict, sliding window

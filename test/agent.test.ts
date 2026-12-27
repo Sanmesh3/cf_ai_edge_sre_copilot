@@ -532,4 +532,51 @@ describe("chat", () => {
     expect(calls).toBe(0);
     expect(text).toContain("model calls a minute");
   });
+
+  /** Answers each step with the next text, in small pieces as the real model does. */
+  const says = async (...replies: string[]) => {
+    const usage = {
+      inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+      outputTokens: { total: 1, text: 1, reasoning: 0 }
+    };
+    const mock = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t" },
+            ...(replies.shift() ?? "").match(/[^]{1,7}/g)!.map((delta) => ({ type: "text-delta", id: "t", delta })),
+            { type: "text-end", id: "t" },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage }
+          ]
+        }) as never
+      })
+    });
+    model.current = mock;
+    const { agent } = setup();
+    agent.messages = [{ id: "1", role: "user", parts: [{ type: "text", text: "Compare the records" }] }];
+    fetchMock.mockImplementation(async () => Response.json({ Status: 0, Answer: [] }));
+    const body = await (await agent.onChatMessage(null)).text();
+    fetchMock.mockImplementation(async () => new Response("", { status }));
+    const chunks = body.split("\n").filter((l) => l.startsWith("data: {")).map((l) => JSON.parse(l.slice(6)));
+    const text = chunks.filter((c) => c.type === "text-delta").map((c) => c.delta).join("");
+    const ran = chunks.filter((c) => c.type === "tool-output-available").length;
+    return { text, ran, error: chunks.find((c) => c.type === "error")?.errorText, calls: mock.doStreamCalls.length };
+  };
+  const call = (recordType: string) =>
+    JSON.stringify({ type: "function", name: "dns_lookup", parameters: { hostname: "github.com", recordType } });
+
+  it("runs tool calls the model wrote as text, and never shows their JSON", async () => {
+    const out = await says(JSON.stringify([call("A"), call("AAAA")]), "**github.com resolves.**");
+    expect(out).toEqual({ text: "**github.com resolves.**", ran: 2, error: undefined, calls: 2 });
+  });
+
+  it("shows a plain message instead of a broken call", async () => {
+    const out = await says(call("A").slice(0, -5));
+    expect(out).toMatchObject({ text: "", ran: 0, error: expect.stringContaining("Try again") });
+  });
+
+  it("passes ordinary JSON-looking answers through unchanged", async () => {
+    expect((await says('{"status": 200}')).text).toBe('{"status": 200}');
+  });
 });
