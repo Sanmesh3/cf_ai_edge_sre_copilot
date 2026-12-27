@@ -1,6 +1,6 @@
 import { isToolUIPart, type UIMessage } from "ai";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { cx } from "../lib";
+import { cx, nearBottom } from "../lib";
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
 import { useVoice } from "./useVoice";
@@ -21,10 +21,17 @@ interface Props {
   onStop: () => void;
 }
 
-export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) {
+export function Chat({ messages, busy, error, onSend: sendMessage, onRetry, onStop }: Props) {
   const [input, setInput] = useState("");
-  const endRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Follow new text only while the reader is at the bottom. Scrolling up to
+  // read stops it, and scrolling back down or sending a message resumes it.
+  const following = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const onSend = (text: string) => {
+    following.current = true;
+    sendMessage(text);
+  };
   // A transcript is sent right away, like a voice assistant. If a reply is
   // still streaming, it waits in the input box instead.
   const voice = useVoice((text) => {
@@ -33,8 +40,9 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
   });
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages]);
+    const el = scrollRef.current;
+    if (el && following.current) el.scrollTop = el.scrollHeight;
+  }, [messages, busy, error]);
 
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
@@ -53,7 +61,11 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
 
   return (
     <section className="flex min-h-0 flex-1 flex-col">
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+      <div
+        ref={scrollRef}
+        onScroll={(e) => (following.current = nearBottom(e.currentTarget))}
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6"
+      >
         {messages.length === 0 ? (
           <EmptyState onPick={(t) => onSend(t)} />
         ) : (
@@ -81,7 +93,6 @@ export function Chat({ messages, busy, error, onSend, onRetry, onStop }: Props) 
             )}
           </div>
         )}
-        <div ref={endRef} />
       </div>
 
       <form onSubmit={submit} className="border-t border-zinc-800 bg-zinc-950/80 px-4 py-3 sm:px-6">

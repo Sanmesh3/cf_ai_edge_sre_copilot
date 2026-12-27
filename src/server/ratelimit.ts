@@ -71,6 +71,17 @@ export function clientIp(request: Request | undefined): string {
   return request?.headers.get("cf-connecting-ip") ?? "local";
 }
 
+/**
+ * Counts one outbound request against a host's limit, or throws
+ * ProbeLimitError. Called before every request to a target, redirect hops and
+ * edge traces included, so no path can go around the limit.
+ */
+export async function guardHost(env: Env, hostname: string): Promise<void> {
+  const host = hostname.toLowerCase().replace(/\.$/, ""); // "a.com." is the same host as "a.com"
+  const { ok, retryAfterSeconds } = await allow(env, "host", host);
+  if (!ok) throw new ProbeLimitError(host, retryAfterSeconds);
+}
+
 /** Thrown when the app's own per-host probe limit is reached. */
 export class ProbeLimitError extends Error {
   constructor(

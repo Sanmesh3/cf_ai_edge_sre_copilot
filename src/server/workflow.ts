@@ -11,9 +11,9 @@ import { generateText } from "ai";
 import { MODEL_ID } from "../shared/types";
 import type { SreAgent } from "./agent";
 import { compactEvidence, fallbackReport, triage, type Evidence } from "./analysis";
-import { dnsLookup, edgeTrace, httpCheck, type HttpCheckResult } from "./diagnostics";
+import { dnsLookup, edgeTrace, httpCheck, type HttpCheckResult, type TraceResult } from "./diagnostics";
 import { REPORT_SYSTEM_PROMPT, reportUserPrompt } from "./prompts";
-import { allow } from "./ratelimit";
+import { guardHost, ProbeLimitError } from "./ratelimit";
 import type { CheckSummary } from "./stats";
 
 export interface InvestigationParams {
@@ -30,6 +30,17 @@ export interface InvestigationProgress {
 }
 
 const PROBE_COUNT = 3;
+
+/** Runs a check, or returns null if this app's own per-host limit stops it. */
+async function unlessLimited<T>(check: () => Promise<T>): Promise<T | null> {
+  try {
+    return await check();
+  } catch (err) {
+    if (err instanceof ProbeLimitError) return null;
+    throw err;
+  }
+}
+
 const STEP_RETRY = {
   retries: { limit: 2, delay: "2 seconds", backoff: "exponential" },
   timeout: "1 minute"
@@ -72,10 +83,10 @@ export class IncidentWorkflow extends AgentWorkflow<
         const probe = await step.do(
           `http probe ${i}`,
           STEP_RETRY,
-          async (): Promise<HttpCheckResult | null> =>
-            (await allow(this.env, "host", hostname)).ok
-              ? httpCheck(url, { timeoutMs: 10_000 })
-              : null
+          (): Promise<HttpCheckResult | null> =>
+            unlessLimited(() =>
+              httpCheck(url, { timeoutMs: 10_000, guard: (host) => guardHost(this.env, host) })
+            )
         );
         if (!probe) {
           await progress("probe", `Stopped probing: this app's per-host check limit for ${hostname} is reached`, 0.6);
@@ -93,9 +104,23 @@ export class IncidentWorkflow extends AgentWorkflow<
 
     // 3. Is it behind Cloudflare, and which colo answers?
     await progress("trace", "Reading the Cloudflare edge trace", 0.68);
+    const noTrace = (error: string): TraceResult => ({
+      hostname,
+      proxied: null,
+      colo: null,
+      httpVersion: null,
+      tlsVersion: null,
+      location: null,
+      error
+    });
     const trace = dnsDead
-      ? { hostname, proxied: false, colo: null, httpVersion: null, tlsVersion: null, location: null }
-      : await step.do("edge trace", STEP_RETRY, () => edgeTrace(hostname));
+      ? noTrace("Skipped: the name doesn't resolve")
+      : ((await step.do("edge trace", STEP_RETRY, () =>
+          unlessLimited(async () => {
+            await guardHost(this.env, hostname);
+            return edgeTrace(hostname);
+          })
+        )) ?? noTrace("Skipped: this app's per-host limit was reached"));
 
     // 4. Baseline from the agent's SQLite history (RPC back to the Durable Object)
     await progress("baseline", "Comparing against stored check history", 0.75);

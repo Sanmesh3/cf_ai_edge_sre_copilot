@@ -5,10 +5,19 @@ import { tool } from "ai";
 import { z } from "zod";
 import { LIMITS } from "../shared/types";
 import type { SreAgent } from "./agent";
-import { DNS_RECORD_TYPES, dnsLookup, edgeTrace, type DnsRecordType } from "./diagnostics";
+import { DNS_RECORD_TYPES, dnsLookup, type DnsRecordType } from "./diagnostics";
 import { verdict } from "./monitoring";
 import { ProbeLimitError } from "./ratelimit";
 import { hostnameFrom, normalizeTarget } from "./validate";
+
+/**
+ * Text from the checked site (TXT records, headers) goes to the model, so keep
+ * it short and on one line. Prompts tell the model to treat it as data only.
+ */
+export function untrusted(text: string, max = 300): string {
+  const line = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim();
+  return line.length > max ? `${line.slice(0, max)}… (truncated)` : line;
+}
 
 export function createTools(agent: SreAgent) {
   return {
@@ -37,7 +46,7 @@ export function createTools(agent: SreAgent) {
           type: result.recordType,
           rcode: result.rcode,
           dnssecValidated: result.dnssecValidated,
-          answers: result.answers.slice(0, 15),
+          answers: result.answers.slice(0, 15).map((a) => ({ ...a, data: untrusted(a.data) })),
           resolverLatencyMs: result.latencyMs,
           ...(result.error ? { error: result.error } : {})
         };
@@ -74,7 +83,7 @@ export function createTools(agent: SreAgent) {
           ...(result.colo ? { probedFrom: result.colo } : {}),
           ...(result.throttled ? { rateLimited: true } : {}),
           ...(result.retryAfterSeconds !== null ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
-          headers,
+          headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, untrusted(v)])),
           ...(result.error ? { error: result.error } : {})
         };
       }
@@ -82,14 +91,20 @@ export function createTools(agent: SreAgent) {
 
     edge_trace: tool({
       description:
-        "Check whether a hostname is proxied through Cloudflare by reading /cdn-cgi/trace. Returns the serving colo, HTTP version, and TLS version when proxied.",
+        "Check whether a hostname is proxied through Cloudflare by reading /cdn-cgi/trace. Returns the serving colo, HTTP version, and TLS version when proxied. proxied is \"unknown\" when the trace failed.",
       inputSchema: z.object({
         hostname: z.string().describe("Hostname, e.g. www.example.com")
       }),
       execute: async ({ hostname }) => {
         const host = hostnameFrom(hostname);
         if (!host.ok) return { error: host.reason };
-        return edgeTrace(host.hostname);
+        try {
+          const trace = await agent.trace(host.hostname);
+          return { ...trace, proxied: trace.proxied ?? "unknown" };
+        } catch (err) {
+          if (err instanceof ProbeLimitError) return { error: err.message };
+          throw err;
+        }
       }
     }),
 
@@ -124,12 +139,9 @@ export function createTools(agent: SreAgent) {
     }),
 
     unwatch_endpoint: tool({
-      description: "Stop monitoring a URL.",
+      description: "Stop monitoring a URL. Removes only an exact match, and lists the options if the name is ambiguous.",
       inputSchema: z.object({ url: z.string().describe("URL to stop monitoring") }),
-      execute: async ({ url }) => {
-        const removed = await agent.removeMonitorByUrl(url);
-        return removed ? { stopped: removed } : { error: `Not watching ${url}.` };
-      }
+      execute: ({ url }) => agent.removeMonitorByUrl(url)
     }),
 
     check_history: tool({

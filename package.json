@@ -2,6 +2,7 @@
   "name": "cf-ai-edge-sre-copilot",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "An AI SRE copilot on Cloudflare: chat with Llama 3.3, run live edge diagnostics, track incidents, and generate postmortems with Workflows.",
   "type": "module",
   "scripts": {

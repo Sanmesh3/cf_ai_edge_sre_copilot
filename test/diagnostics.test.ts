@@ -8,6 +8,7 @@ import {
   parseRetryAfter,
   parseTrace
 } from "../src/server/diagnostics";
+import { ProbeLimitError } from "../src/server/ratelimit";
 
 /** A fetch stub that serves responses from a URL -> Response map. */
 function fakeFetch(routes: Record<string, () => Response>) {
@@ -61,6 +62,23 @@ describe("DNS over HTTPS", () => {
 });
 
 describe("httpCheck", () => {
+  it("asks the guard before every request, redirect hops included", async () => {
+    const { fetcher, calls } = fakeFetch({
+      "https://a.example.com/": () => new Response(null, { status: 302, headers: { location: "https://b.example.com/" } }),
+      "https://b.example.com/": () => new Response("ok")
+    });
+    const hosts: string[] = [];
+    await httpCheck("https://a.example.com/", { fetcher, guard: async (h) => void hosts.push(h) });
+    expect(hosts).toEqual(["a.example.com", "b.example.com"]);
+
+    calls.length = 0;
+    const guard = async (h: string) => {
+      if (h === "b.example.com") throw new ProbeLimitError(h, 9);
+    };
+    await expect(httpCheck("https://a.example.com/", { fetcher, guard })).rejects.toBeInstanceOf(ProbeLimitError);
+    expect(calls).toEqual(["https://a.example.com/"]);
+  });
+
   it("refuses a disallowed target without fetching it", async () => {
     const { fetcher, calls } = fakeFetch({});
     for (const url of ["http://localhost:8080/", "http://10.0.0.1/", "https://example.com:5198/"]) {
@@ -176,6 +194,16 @@ describe("edge trace", () => {
     });
     expect(await edgeTrace("proxied.example.com", fetcher)).toMatchObject({ proxied: true, colo: "LHR" });
     expect(await edgeTrace("direct.example.com", fetcher)).toMatchObject({ proxied: false, colo: null });
+  });
+
+  it("says unknown, not unproxied, when the trace is refused or fails", async () => {
+    const { fetcher } = fakeFetch({
+      "https://blocked.example.com/cdn-cgi/trace": () => new Response("no", { status: 403 }),
+      "https://broken.example.com/cdn-cgi/trace": () => new Response("no", { status: 522 })
+    });
+    for (const host of ["blocked.example.com", "broken.example.com", "unreachable.example.com"]) {
+      expect(await edgeTrace(host, fetcher)).toMatchObject({ proxied: null, error: expect.any(String) });
+    }
   });
 
   it("parses colo codes from ray IDs", () => {

@@ -47,6 +47,14 @@ export function hostOf(url: string): string {
   }
 }
 
+/** Whether a scroll container is at, or almost at, its end. */
+export function nearBottom(
+  el: { scrollTop: number; clientHeight: number; scrollHeight: number },
+  slack = 80
+): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= slack;
+}
+
 export function cx(...classes: (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(" ");
 }

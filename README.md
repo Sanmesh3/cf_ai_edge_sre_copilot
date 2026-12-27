@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-119_passing-2EA44F?logo=vitest&logoColor=white" alt="119 tests passing" />
+<img src="https://img.shields.io/badge/tests-138_passing-2EA44F?logo=vitest&logoColor=white" alt="138 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Run it locally](#run-it-locally) · [Design notes](#design-notes) · [Prompt history](PROMPTS.md)
 
@@ -177,11 +177,11 @@ To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 119 unit tests: target validation, the agent's monitor and incident wiring, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
+| `npm test` | 138 unit tests: target validation, the agent's monitor and incident wiring, the investigation Workflow, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 
-The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The `SreAgent` tests run the real class over a small stand-in for the Agents SDK base class. The parts that only run inside Cloudflare's runtime, such as the Workflow's steps, were checked against the deployed app.
+The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The `SreAgent` tests run the real class over a small stand-in for the Agents SDK base class. The `IncidentWorkflow` tests do the same with steps that run immediately. Durable step storage, scheduling and the model's answers only exist on Cloudflare, so those were checked against the deployed app. GitHub Actions runs the typecheck, tests and build on every push.
 
 ### Rate limiting
 
@@ -201,7 +201,7 @@ The probe still identifies itself honestly in its User-Agent. Pretending to be a
 
 | Rule | Key | Limit | Protects |
 | --- | --- | --- | --- |
-| `host` | target hostname | 30 probes a minute, across all sessions | Other people's sites. The demo can't be used to hammer one. |
+| `host` | target hostname | 30 requests a minute, across all sessions, counting redirect hops and edge traces | Other people's sites. The demo can't be used to hammer one. |
 | `ai` | client IP | 15 a minute | Workers AI quota. Counts chat messages and voice transcriptions. |
 | `investigation` | client IP | 5 a minute | Workflow runs. |
 
@@ -214,6 +214,8 @@ I first used the [Workers Rate Limiting](https://developers.cloudflare.com/worke
 - Triage runs before the LLM. Rules decide the severity and category, and the model explains them. That keeps the report tied to measured values and gives a useful fallback.
 - Llama 3.3 on Workers AI has a 24k-token context window. Tool results are trimmed to the fields that matter, only the last 16 messages go to the model, and older tool calls are pruned.
 - Outbound requests are restricted: targets must be public hostnames over http or https on ports 80, 443, 8080 or 8443. IP literals, `localhost`, `.local`, `.internal` and similar names are refused, and so are URLs with credentials. Every redirect is re-checked against the same rules. Response bodies are never read, except for the small `/cdn-cgi/trace` text.
+- Text from a checked site (TXT records, headers, redirect URLs) reaches the model, so a site could try to plant instructions there. Tool results strip control characters and cut long values, both prompts say to treat that text as data, and the UI never loads images from a reply. This lowers the risk but can't remove it. The tools can only check public hosts and manage this session's monitors.
+- When the edge trace is refused or fails, the answer is "unknown", not "not proxied by Cloudflare".
 - Clients can't write agent state. The Agents SDK allows it by default, which would skip the URL checks and the limits below, so `SreAgent` rejects it in `validateStateChange`. All changes go through its callable methods.
 - Limits per session: 5 monitors, 1 to 60 minute intervals, monitors expire after 24 hours (adding one again renews it), at most 2 investigations at once, 20 incidents kept, and 7 days of check history. The rate limits above apply on top of these.
 - Voice moved from the Web Speech API to Whisper. Web Speech sends audio to the browser vendor's speech service: it worked on my phone but failed on a desktop Chrome, and Firefox doesn't have it. Recording with `MediaRecorder` and transcribing on Workers AI works in every current browser, keeps the audio on Cloudflare, and shows a clear message when the microphone is blocked. Clips are capped at 30 seconds in the browser and 2 MB on the server, and `/api/transcribe` accepts posts only from the app's own page.
@@ -251,3 +253,7 @@ wrangler.jsonc      bindings: AI, Durable Objects, Workflow, assets
 ## AI-assisted development
 
 I built this with Claude Code. My prompts are in [PROMPTS.md](PROMPTS.md), and the prompts the app itself sends to Llama 3.3 are in [`src/server/prompts.ts`](src/server/prompts.ts).
+
+## License
+
+[MIT](LICENSE)

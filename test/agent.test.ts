@@ -186,3 +186,46 @@ describe("addMonitor", () => {
     expect(agent.state.monitors).toHaveLength(1);
   });
 });
+
+describe("removeMonitorByUrl", () => {
+  const mon = (id: string, url: string) => watched({ id, url });
+
+  it("never removes a different host that contains the name", async () => {
+    const { agent } = setup({ monitors: [mon("a", "https://api.example.com/")] });
+    for (const input of ["example.com", "", "api.example.co"]) {
+      expect(await agent.removeMonitorByUrl(input)).toHaveProperty("error");
+    }
+    expect(agent.state.monitors).toHaveLength(1);
+  });
+
+  it("finds a monitor by host alone or with the other scheme", async () => {
+    const { agent } = setup({
+      monitors: [mon("a", "https://a.example.com/health"), mon("b", "http://b.example.com/x")]
+    });
+    expect(await agent.removeMonitorByUrl("a.example.com")).toEqual({ stopped: "https://a.example.com/health" });
+    expect(await agent.removeMonitorByUrl("b.example.com/x")).toEqual({ stopped: "http://b.example.com/x" });
+    expect(agent.state.monitors).toHaveLength(0);
+  });
+
+  it("asks which one when several match", async () => {
+    const { agent } = setup({
+      monitors: [mon("a", "https://a.example.com/one"), mon("b", "https://a.example.com/two")]
+    });
+    expect(await agent.removeMonitorByUrl("a.example.com")).toMatchObject({ error: expect.stringContaining("which one") });
+    expect(agent.state.monitors).toHaveLength(2);
+  });
+});
+
+describe("per-host limit", () => {
+  it("counts edge traces and probes together", async () => {
+    const { agent } = setup();
+    for (let i = 0; i < LIMITS.probesPerHostPerMinute; i++) {
+      // A trailing dot names the same host, so it can't be used for a second budget.
+      await (i % 2 ? agent.trace("a.example.com") : agent.probe("https://a.example.com./"));
+    }
+    fetchMock.mockClear();
+    await expect(agent.trace("a.example.com")).rejects.toThrow(/holding off/);
+    await expect(agent.probe("https://a.example.com/")).rejects.toThrow(/holding off/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

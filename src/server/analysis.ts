@@ -75,6 +75,8 @@ export function triage(e: Evidence): Finding {
     signals.push(
       `Proxied by Cloudflare (trace colo ${e.trace.colo}, ${e.trace.httpVersion ?? "?"}, ${e.trace.tlsVersion ?? "?"})`
     );
+  } else if (e.trace.proxied === null) {
+    signals.push(`Cloudflare proxying unknown (${e.trace.error ?? "the edge trace failed"})`);
   }
 
   // 1. DNS failures. Nothing else matters if the name doesn't resolve.
@@ -307,7 +309,7 @@ export function compactEvidence(e: Evidence) {
       ...(e.trace.proxied ? { cfCacheStatus: p.headers["cf-cache-status"] ?? null } : {}),
       error: p.error ?? null
     })),
-    cloudflareProxied: e.trace.proxied,
+    cloudflareProxied: e.trace.proxied ?? `unknown: ${e.trace.error ?? "the edge trace failed"}`,
     traceColo: e.trace.colo,
     baseline: e.baseline
   };

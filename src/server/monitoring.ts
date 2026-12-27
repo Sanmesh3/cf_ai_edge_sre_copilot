@@ -5,6 +5,7 @@
 
 import { LIMITS, type Incident, type Monitor, type MonitorStatus } from "../shared/types";
 import type { HttpCheckResult } from "./diagnostics";
+import { normalizeTarget } from "./validate";
 
 export const SLOW_MS = 2000;
 /** Lets a monitor run when the minute alarm fires slightly early. */
@@ -123,6 +124,23 @@ export function outageAction(
   const same = incidents.filter((i) => i.url === url && i.status !== "failed");
   if (same.some((i) => i.openedAt >= downSince)) return "covered";
   return same.some((i) => i.status === "investigating") ? "wait" : "start";
+}
+
+/**
+ * The monitors a user could mean by `input`: the exact URL, else the same
+ * host and path on either scheme, else, for a bare host, every monitor on
+ * exactly that host. "example.com" never matches "api.example.com".
+ */
+export function findMonitors(monitors: Monitor[], input: string): Monitor[] {
+  const target = normalizeTarget(input);
+  if (!target.ok) return [];
+  const { url } = target;
+  const exact = monitors.filter((m) => m.url === url.toString());
+  if (exact.length) return exact;
+  const withoutScheme = (u: URL) => u.host + u.pathname + u.search;
+  const same = monitors.filter((m) => withoutScheme(new URL(m.url)) === withoutScheme(url));
+  if (same.length || url.pathname !== "/" || url.search) return same;
+  return monitors.filter((m) => new URL(m.url).hostname === url.hostname);
 }
 
 /**

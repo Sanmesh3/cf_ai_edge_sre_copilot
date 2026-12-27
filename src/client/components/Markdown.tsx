@@ -7,7 +7,10 @@ export function Markdown({ children }: { children: string }) {
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
-          a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" />
+          a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
+          // Replies can quote text from a checked site. Loading an image from it
+          // would send a request to that site's server, so show the alt text only.
+          img: ({ alt }) => <span>{alt ? `[image: ${alt}]` : "[image]"}</span>
         }}
       >
         {children}

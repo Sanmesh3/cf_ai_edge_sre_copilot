@@ -27,10 +27,10 @@ import {
   type IncidentReport,
   type Monitor
 } from "../shared/types";
-import { httpCheck, type HttpCheckResult } from "./diagnostics";
-import { applyCheck, isDue, outageAction, RecentResults } from "./monitoring";
+import { edgeTrace, httpCheck, type HttpCheckResult, type TraceResult } from "./diagnostics";
+import { applyCheck, findMonitors, isDue, outageAction, RecentResults } from "./monitoring";
 import { chatSystemPrompt } from "./prompts";
-import { allow, ProbeLimitError } from "./ratelimit";
+import { allow, guardHost, ProbeLimitError } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
 import { createTools } from "./tools";
 import { normalizeTarget } from "./validate";
@@ -190,18 +190,21 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   /**
    * Every HTTP check from chat, monitors and the panel goes through here.
    * A chat check can reuse a result from the last few seconds (the model
-   * sometimes asks twice), and every real probe counts against the app-wide
-   * per-host limit. Throws ProbeLimitError when that limit is reached.
+   * sometimes asks twice), and every real request, redirects included, counts
+   * against the app-wide per-host limit. Throws ProbeLimitError when that limit is reached.
    */
   async probe(url: string, { reuseRecent = false } = {}): Promise<HttpCheckResult & { reused?: boolean }> {
     const cached = reuseRecent ? this.#recentChecks.get(url, Date.now()) : undefined;
     if (cached) return { ...cached, reused: true };
-    const host = new URL(url).hostname;
-    const limited = await allow(this.env, "host", host);
-    if (!limited.ok) throw new ProbeLimitError(host, limited.retryAfterSeconds);
-    const result = await httpCheck(url, { timeoutMs: 8000 });
+    const result = await httpCheck(url, { timeoutMs: 8000, guard: (host) => guardHost(this.env, host) });
     this.#recentChecks.set(url, result);
     return result;
+  }
+
+  /** Edge trace for the chat. Counts against the per-host limit like a probe. */
+  async trace(hostname: string): Promise<TraceResult> {
+    await guardHost(this.env, hostname);
+    return edgeTrace(hostname);
   }
 
   recordCheck(url: string, r: HttpCheckResult, source: "chat" | "monitor" | "manual") {
@@ -300,15 +303,19 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     return this.state.monitors.length < before;
   }
 
-  async removeMonitorByUrl(rawUrl: string): Promise<string | null> {
-    const target = normalizeTarget(rawUrl);
-    const url = target.ok ? target.url.toString() : rawUrl;
-    const monitor =
-      this.state.monitors.find((m) => m.url === url) ??
-      this.state.monitors.find((m) => m.url.includes(rawUrl.replace(/^https?:\/\//, "")));
-    if (!monitor) return null;
-    await this.removeMonitor(monitor.id);
-    return monitor.url;
+  /** Removes the monitor the user named. Refuses to guess when it's unclear which one. */
+  async removeMonitorByUrl(rawUrl: string): Promise<{ stopped: string } | { error: string }> {
+    const matches = findMonitors(this.state.monitors, rawUrl);
+    if (matches.length === 1) {
+      await this.removeMonitor(matches[0].id);
+      return { stopped: matches[0].url };
+    }
+    const list = (ms: Monitor[]) => ms.map((m) => m.url).join(", ");
+    if (matches.length > 1) {
+      return { error: `Several monitors match ${rawUrl}: ${list(matches)}. Ask the user which one to stop.` };
+    }
+    const watched = this.state.monitors.length ? ` Watched: ${list(this.state.monitors)}.` : "";
+    return { error: `Not watching ${rawUrl}. Nothing was removed.${watched}` };
   }
 
   @callable()

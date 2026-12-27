@@ -3,6 +3,7 @@
 // Every probe returns a result object, never throws for network failures,
 // so the LLM, the scheduler, and the workflow all see the failure as data.
 
+import { ProbeLimitError } from "./ratelimit";
 import { normalizeTarget } from "./validate";
 
 type Fetcher = (input: string, init?: RequestInit) => Promise<Response>;
@@ -209,9 +210,15 @@ export function coloFromRay(ray: string | null): string | null {
 
 export async function httpCheck(
   rawUrl: string,
-  opts: { timeoutMs?: number; maxRedirects?: number; fetcher?: Fetcher } = {}
+  opts: {
+    timeoutMs?: number;
+    maxRedirects?: number;
+    fetcher?: Fetcher;
+    /** Runs before each request, redirect hops included. Throws ProbeLimitError to stop the check. */
+    guard?: (hostname: string) => Promise<void>;
+  } = {}
 ): Promise<HttpCheckResult> {
-  const { timeoutMs = 10_000, maxRedirects = 5, fetcher = defaultFetch } = opts;
+  const { timeoutMs = 10_000, maxRedirects = 5, fetcher = defaultFetch, guard } = opts;
   const started = Date.now();
   const redirects: HttpHop[] = [];
   let current = rawUrl;
@@ -240,6 +247,7 @@ export async function httpCheck(
 
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
+      await guard?.(new URL(current).hostname);
       const res = await fetcher(current, {
         method: "GET",
         redirect: "manual",
@@ -282,6 +290,8 @@ export async function httpCheck(
     }
     return fail(`Too many redirects (more than ${maxRedirects}).`);
   } catch (err) {
+    // Our own limit says nothing about the site, so it must not look like a failed check.
+    if (err instanceof ProbeLimitError) throw err;
     return fail(errorMessage(err));
   }
 }
@@ -292,8 +302,8 @@ export async function httpCheck(
 
 export interface TraceResult {
   hostname: string;
-  /** True when the hostname is proxied through Cloudflare. */
-  proxied: boolean;
+  /** Whether the hostname is proxied through Cloudflare. Null when the trace couldn't tell. */
+  proxied: boolean | null;
   colo: string | null;
   httpVersion: string | null;
   tlsVersion: string | null;
@@ -330,7 +340,10 @@ export async function edgeTrace(
     });
     if (!res.ok) {
       await res.body?.cancel();
-      return base;
+      // A 404 or a redirect comes from a server that doesn't know this path, so
+      // it isn't Cloudflare. A refusal or a server error proves nothing.
+      const refused = [401, 403, 429].includes(res.status) || res.status >= 500;
+      return refused ? { ...base, proxied: null, error: `The trace request got HTTP ${res.status}` } : base;
     }
     const text = (await res.text()).slice(0, 2000);
     const kv = parseTrace(text);
@@ -344,7 +357,7 @@ export async function edgeTrace(
       location: kv.loc ?? null
     };
   } catch (err) {
-    return { ...base, error: errorMessage(err) };
+    return { ...base, proxied: null, error: errorMessage(err) };
   }
 }
 

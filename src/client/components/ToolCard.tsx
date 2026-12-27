@@ -22,6 +22,9 @@ function describeInput(name: string, input: Json | undefined): string {
 }
 
 function describeOutput(name: string, o: Json): { text: string; tone: "ok" | "bad" | "neutral" } {
+  if (name === "edge_trace" && o.proxied === "unknown") {
+    return { text: `Couldn't tell if it's behind Cloudflare: ${o.error}`, tone: "neutral" };
+  }
   if (typeof o.error === "string") return { text: o.error, tone: "bad" };
   switch (name) {
     case "dns_lookup": {
