@@ -1,11 +1,20 @@
 import { useAgentChat } from "@cloudflare/ai-chat/react";
 import { useAgent } from "agents/react";
+import { X } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 import type { SreAgent } from "../server/agent";
 import type { AgentState, AlertMessage } from "../shared/types";
-import { PulseIcon, Chat } from "./components/Chat";
+import { Chat } from "./components/Chat";
 import { OpsPanel, type OpsActions } from "./components/OpsPanel";
-import { cx, loadSessionId, resetSessionId } from "./lib";
+import { Button, Colo, Dot, PulseMark, type Tone } from "./components/ui";
+import { cx, loadSessionId, resetSessionId, useNearestColo } from "./lib";
+
+const TOAST_TONE: Record<AlertMessage["level"], Tone> = {
+  info: "neutral",
+  success: "ok",
+  warning: "warn",
+  critical: "bad"
+};
 
 interface Toast extends Omit<AlertMessage, "type"> {
   id: number;
@@ -26,6 +35,9 @@ export function App() {
 function Session({ sessionId, onNewSession }: { sessionId: string; onNewSession: () => void }) {
   const [connected, setConnected] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  // Small screens show one pane at a time. Wide screens always show both.
+  const [pane, setPane] = useState<"chat" | "ops">("chat");
+  const colo = useNearestColo();
 
   const pushToast = useCallback((t: Omit<Toast, "id">) => {
     const id = Date.now() + Math.random();
@@ -73,48 +85,49 @@ function Session({ sessionId, onNewSession }: { sessionId: string; onNewSession:
     [pushToast]
   );
 
+  const watching = agent.state?.monitors.length ?? 0;
+
   return (
     <div className="flex h-dvh flex-col">
-      <header className="flex items-center gap-2 border-b border-zinc-800 px-4 py-3 sm:gap-3 sm:px-6">
-        <div className="flex size-8 items-center justify-center rounded-lg bg-orange-500/15 text-orange-300">
-          <PulseIcon size={18} />
-        </div>
-        <div className="min-w-0">
-          <h1 className="truncate text-sm font-semibold text-zinc-100">Edge SRE Copilot</h1>
-          <p className="hidden truncate text-xs text-zinc-500 sm:block">
-            Llama 3.3 on Workers AI · Agents SDK · Durable Objects · Workflows
-          </p>
-        </div>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          <span
-            className={cx(
-              "flex items-center gap-1.5 rounded-full px-2 py-1 text-xs",
-              connected ? "text-emerald-400" : "text-zinc-500"
-            )}
-            title={`Session ${sessionId}`}
-          >
-            <span className={cx("size-1.5 rounded-full", connected ? "bg-emerald-400" : "bg-zinc-600")} />
-            <span className="hidden sm:inline">{connected ? "connected" : "connecting…"}</span>
+      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-4 sm:px-6">
+        <PulseMark />
+        <h1 className="truncate text-base font-medium text-ink">Edge SRE Copilot</h1>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <span className="mr-2 flex items-center gap-2 text-[13px] text-ink-2" title={`Session ${sessionId}`}>
+            <Dot tone={connected ? "ok" : "neutral"} />
+            <span className="hidden sm:inline">{connected ? "Connected" : "Connecting"}</span>
+            {connected && colo && <Colo code={colo} title={`You reach Cloudflare through its ${colo} data center`} />}
           </span>
-          <button
-            onClick={clearHistory}
-            className="whitespace-nowrap rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
-          >
-            Clear<span className="hidden sm:inline"> chat</span>
-          </button>
-          <button
-            onClick={onNewSession}
-            className="whitespace-nowrap rounded-md border border-zinc-800 px-2.5 py-1 text-xs text-zinc-400 hover:border-zinc-600 hover:text-zinc-200"
-            title="Start over with a fresh agent (new Durable Object)"
-          >
-            New session
-          </button>
+          <Button quiet onClick={clearHistory}>
+            Clear<span className="-ml-1 hidden sm:inline">chat</span>
+          </Button>
+          <Button quiet onClick={onNewSession} title="Start over with no chat, monitors or incidents">
+            New<span className="-ml-1 hidden sm:inline">session</span>
+          </Button>
         </div>
       </header>
 
-      <main className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <nav aria-label="Panes" className="flex shrink-0 gap-1 border-b border-line p-2 lg:hidden">
+        {(["chat", "ops"] as const).map((p) => (
+          <button
+            key={p}
+            onClick={() => setPane(p)}
+            aria-current={pane === p ? "page" : undefined}
+            className={cx(
+              "h-10 flex-1 rounded-lg text-sm transition-colors",
+              pane === p ? "bg-raised text-ink" : "text-ink-2"
+            )}
+          >
+            {p === "chat" ? "Chat" : "Monitors"}
+            {p === "ops" && watching > 0 && <span className="ml-2 font-mono text-xs text-ink-3">{watching}</span>}
+          </button>
+        ))}
+      </nav>
+
+      <main className="flex min-h-0 flex-1">
         <Chat
           messages={messages}
+          visible={pane === "chat"}
           busy={busy}
           error={error?.message ?? null}
           onSend={(text) => {
@@ -127,23 +140,32 @@ function Session({ sessionId, onNewSession }: { sessionId: string; onNewSession:
           }}
           onStop={stop}
         />
-        <OpsPanel state={agent.state} actions={actions} onError={onError} />
+        <OpsPanel state={agent.state} visible={pane === "ops"} actions={actions} onError={onError} />
       </main>
 
-      <div className="pointer-events-none fixed right-4 bottom-20 z-40 flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
+      <div
+        role="status"
+        // Below the tabs on small screens, over the chat and clear of the monitors on wide ones.
+        className="pointer-events-none fixed top-32 right-4 z-40 flex w-96 max-w-[calc(100vw-2rem)] flex-col gap-2 lg:top-18 lg:right-[416px]"
+      >
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={cx(
-              "pointer-events-auto rounded-lg border bg-zinc-900/95 px-4 py-3 shadow-xl backdrop-blur",
-              t.level === "critical" && "border-red-500/50",
-              t.level === "warning" && "border-amber-500/50",
-              t.level === "success" && "border-emerald-500/50",
-              t.level === "info" && "border-zinc-700"
-            )}
+            className="enter pointer-events-auto flex gap-3 rounded-xl border border-line-strong bg-raised p-4 shadow-lg shadow-black/30"
           >
-            <p className="text-sm font-medium text-zinc-100">{t.title}</p>
-            {t.detail && <p className="mt-0.5 text-xs text-zinc-400">{t.detail}</p>}
+            <Dot tone={TOAST_TONE[t.level]} className="mt-1.5" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium break-words text-ink">{t.title}</p>
+              {t.detail && <p className="mt-1 text-[13px] leading-5 break-words text-ink-2">{t.detail}</p>}
+            </div>
+            <Button
+              quiet
+              onClick={() => setToasts((all) => all.filter((x) => x.id !== t.id))}
+              aria-label="Dismiss"
+              className="-mt-1.5 -mr-2 px-2"
+            >
+              <X size={16} strokeWidth={1.5} aria-hidden />
+            </Button>
           </div>
         ))}
       </div>

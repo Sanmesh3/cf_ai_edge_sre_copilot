@@ -38,6 +38,18 @@ export function ago(ts: number | null, now: number): string {
   return `${h}h ago`;
 }
 
+/** The Cloudflare data center this browser reaches, e.g. "SJC". Null until known. */
+export function useNearestColo(): string | null {
+  const [colo, setColo] = useState<string | null>(null);
+  useEffect(() => {
+    fetch("/healthz")
+      .then((r) => r.json() as Promise<{ colo?: string | null }>)
+      .then((d) => setColo(d.colo ?? null))
+      .catch(() => {});
+  }, []);
+  return colo;
+}
+
 export function hostOf(url: string): string {
   try {
     const u = new URL(url);

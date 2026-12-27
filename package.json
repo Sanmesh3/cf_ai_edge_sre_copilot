@@ -16,8 +16,11 @@
   "dependencies": {
     "@ai-sdk/react": "^4.0.213",
     "@cloudflare/ai-chat": "^0.13.0",
+    "@fontsource/ibm-plex-mono": "^6.0.1",
+    "@fontsource/ibm-plex-sans": "^6.0.1",
     "agents": "^0.37.1",
     "ai": "^7.1.17",
+    "lucide-react": "^1.96.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",

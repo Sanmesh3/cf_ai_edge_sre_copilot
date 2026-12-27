@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-139_passing-2EA44F?logo=vitest&logoColor=white" alt="139 tests passing" />
+<img src="https://img.shields.io/badge/tests-144_passing-2EA44F?logo=vitest&logoColor=white" alt="144 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Run it locally](#run-it-locally) · [Design notes](#design-notes) · [Prompt history](PROMPTS.md)
 
@@ -177,7 +177,7 @@ To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 139 unit tests: target validation, the agent's monitor and incident wiring, the investigation Workflow, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
+| `npm test` | 144 unit tests: target validation, the agent's monitor and incident wiring, the investigation Workflow, probes with a stubbed `fetch`, monitor state and backoff, the latency chart, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 
@@ -252,7 +252,7 @@ wrangler.jsonc      bindings: AI, Durable Objects, Workflow, assets
 
 ## AI-assisted development
 
-I built this with Claude Code. My prompts are in [PROMPTS.md](PROMPTS.md), and the prompts the app itself sends to Llama 3.3 are in [`src/server/prompts.ts`](src/server/prompts.ts).
+I built this with Claude Code. The interface follows the [unslop](https://github.com/heydamir/unslop) design skill by Damir Sokolovsky ([@heydamir](https://x.com/heydamir)), CC BY 4.0. My prompts are in [PROMPTS.md](PROMPTS.md), and the prompts the app itself sends to Llama 3.3 are in [`src/server/prompts.ts`](src/server/prompts.ts).
 
 ## License
 

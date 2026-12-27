@@ -188,3 +188,23 @@ The new `test/agent.test.ts` runs the real `SreAgent` class over a stand-in for 
 - **Project setup.** GitHub Actions runs the typecheck, tests and build. There are tests for `IncidentWorkflow` and an MIT license.
 
 Testing the deployed chat found something the unit tests had missed: asked to stop watching example.com, Llama saw `www.example.com` in the watch list and passed that instead. The agent now compares the model's choice with the hosts in the user's message, and refuses if they differ. After redeploying, the app kept the monitor, said what it was watching, and removed it after a "yes". There are 139 tests, up from 119.
+
+### Prompt 15
+
+> Token generated called new and here: [token removed]
+
+Claude used the token for two pushes, to add the GitHub Actions workflow, and didn't save it. The first CI run failed because `actions/checkout@v5` can't fetch SHA-256 repositories. Version 7 can, and the next run passed.
+
+### Prompt 16
+
+> Use https://github.com/heydamir/unslop and revamp the interface.T
+
+Claude read the [unslop](https://github.com/heydamir/unslop) design skill, by Damir Sokolovsky ([@heydamir](https://x.com/heydamir)), and followed its audit, direction and passes. The direction was a night-shift instrument panel:
+
+- **Color and type.** One neutral gray ramp and IBM Plex Sans and Mono. Orange marks only the current reading, progress and keyboard focus. Green, amber and red only mean a status, and a word always says the same thing.
+- **Checks in chat.** The checks behind an answer share one readout, where each used to have its own card. HTTP readings carry the code of the data center they came from.
+- **Monitors.** The latency chart breaks at a failed check. Before, it drew the timeout as if it were latency.
+- **Phones.** Chat and monitors are separate tabs. Before, the monitors were squeezed under the chat.
+- **Alerts and reports.** Alerts no longer cover the message box and can be dismissed. Reports open in a native dialog that keeps keyboard focus.
+
+Claude ran the app locally with the real model and checked it in headless Chrome at desktop and phone sizes. That turned up alerts covering the monitor form and a "peak 1 ms" label on endpoints that had never answered, and both were fixed. There are 144 tests, up from 139.
