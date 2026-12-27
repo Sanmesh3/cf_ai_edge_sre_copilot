@@ -180,6 +180,20 @@ describe("guardModelCall", () => {
     await expect(guardModelCall(env, null)).resolves.toBeUndefined();
   });
 
+  it("stops one visitor at their share of the day, and leaves the rest to others", async () => {
+    const env = { RATE_LIMITER: limiterNamespace().ns } as Env;
+    // Spread out, so the limit per minute isn't what stops them. Reports count too.
+    for (let i = 0; i < LIMITS.aiCallsPerVisitorPerDay; i++) {
+      vi.setSystemTime(T0 + i * 10_000);
+      await guardModelCall(env, "v1", i % 2 === 0);
+    }
+    await expect(guardModelCall(env, "v1")).rejects.toThrow(/your share.*back at 00:00 UTC/);
+    await expect(guardModelCall(env, "v1", true)).rejects.toThrow(/your share/);
+    await expect(guardModelCall(env, "v2")).resolves.toBeUndefined();
+    vi.setSystemTime(Math.ceil((T0 + 1) / 86_400_000) * 86_400_000);
+    await expect(guardModelCall(env, "v1")).resolves.toBeUndefined();
+  });
+
   it("says how long until the quota is back", () => {
     const at = (time: string) => new DailyBudgetError(Date.parse(`2026-12-27T${time}Z`));
     expect(at("08:48:00").message).toContain("in about 15 hours");

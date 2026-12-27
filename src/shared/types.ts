@@ -126,6 +126,8 @@ export const LIMITS = {
    * and a typical call here uses about 100 (3,000 tokens in, 100 out).
    */
   aiCallsPerDay: 90,
+  /** One visitor's share of that, so nobody can use up the day for everyone else. */
+  aiCallsPerVisitorPerDay: 30,
   investigationsPerMinute: 5,
   newMonitorsPerDay: 30,
   autoInvestigationsPerDay: 20

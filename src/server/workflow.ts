@@ -20,6 +20,8 @@ export interface InvestigationParams {
   incidentId: string;
   url: string;
   symptom: string;
+  /** Whose daily AI share the report counts against (see visitorKey). Null if unknown. */
+  visitor?: string | null;
 }
 
 export interface InvestigationProgress {
@@ -75,7 +77,7 @@ export class IncidentWorkflow extends AgentWorkflow<
   InvestigationProgress
 > {
   async run(event: AgentWorkflowEvent<InvestigationParams>, step: AgentWorkflowStep) {
-    const { incidentId, url, symptom } = event.payload;
+    const { incidentId, url, symptom, visitor = null } = event.payload;
     const hostname = new URL(url).hostname;
     const progress = (name: string, message: string, percent: number) =>
       this.reportProgress({ incidentId, step: name, message, percent });
@@ -179,7 +181,7 @@ export class IncidentWorkflow extends AgentWorkflow<
     );
     const report = await step.do("write report", { timeout: "2 minutes" }, async () => {
       try {
-        await guardModelCall(this.env, null);
+        await guardModelCall(this.env, visitor, true);
         const ai = createAI({ binding: this.env.AI });
         const { text } = await withDeadline(REPORT_TIMEOUT_MS, (abortSignal) =>
           generateText({

@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-218_passing-2EA44F?logo=vitest&logoColor=white" alt="218 tests passing" />
+<img src="https://img.shields.io/badge/tests-220_passing-2EA44F?logo=vitest&logoColor=white" alt="220 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Rate limiting](#rate-limiting) · [Run it locally](#run-it-locally) · [Design notes](#design-notes)
 
@@ -203,6 +203,7 @@ The probe still identifies itself honestly in its User-Agent. Pretending to be a
 | `site` | registrable domain, so subdomains share it | 60 a minute, 20 of them kept for scheduled checks | Sites with wildcard DNS |
 | `probe` | visitor | 30 checks a minute, on any host | Everyone else's share |
 | `ai` | visitor | 30 model calls a minute. Each step of a chat reply counts, and so does each voice clip. | Workers AI quota |
+| `aiVisitorDaily` | visitor | 30 model calls per UTC day, including the reports of investigations they started or whose monitor they added. | Everyone else's share of the day |
 | `aiDaily` | whole app | 90 model calls per UTC day, reports included. After that, chat and voice say when they are back, and the rules write the reports. | The free Workers AI quota of 10,000 neurons a day. A typical call uses about 100. |
 | `investigation` | visitor | 5 a minute, started by hand or in chat | Workflow runs |
 | `autoInvestigation` | visitor who added the monitor | 20 a day | Workflow runs with nobody watching |
@@ -232,7 +233,7 @@ To try it without `wrangler login`, run `OFFLINE=1 npm run dev`. It still needs 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 218 unit tests |
+| `npm test` | 220 unit tests |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 

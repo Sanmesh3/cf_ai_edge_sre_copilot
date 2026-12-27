@@ -354,6 +354,7 @@ describe("automatic investigations", () => {
     for (let i = 0; i < 2; i++) await nextRound(second.agent);
     expect(first.base.runWorkflow).toHaveBeenCalledTimes(1);
     expect(second.base.runWorkflow).not.toHaveBeenCalled();
+    expect(first.base.runWorkflow.mock.calls[0][1]).toMatchObject({ visitor: "198.51.100.1" });
     expect(second.alerts.at(-1)!.detail).toContain("daily limit");
   });
 });

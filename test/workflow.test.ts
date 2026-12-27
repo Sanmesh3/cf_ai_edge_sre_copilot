@@ -3,8 +3,9 @@
 
 import { generateText } from "ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { guardHost, limitFor } from "../src/server/ratelimit";
+import { guardHost, guardModelCall, limitFor } from "../src/server/ratelimit";
 import { IncidentWorkflow, REPORT_TIMEOUT_MS } from "../src/server/workflow";
+import { LIMITS } from "../src/shared/types";
 import { limiterNamespace } from "./helpers";
 
 vi.mock("agents/workflows", () => ({
@@ -59,7 +60,7 @@ async function investigate(site: Site, env = { RATE_LIMITER: limiterNamespace().
     env,
     agent: { completeInvestigation, getCheckSummary: site.baseline ?? (async () => ({ checks: 0 })) }
   });
-  const payload = { incidentId: "INC-1", url: `https://${HOST}/`, symptom: "it is down" };
+  const payload = { incidentId: "INC-1", url: `https://${HOST}/`, symptom: "it is down", visitor: "198.51.100.1" };
   await workflow.run({ payload } as never, step as never);
   return { saved: completeInvestigation.mock.calls[0][1], steps, requests };
 }
@@ -148,5 +149,12 @@ describe("IncidentWorkflow", () => {
   it("carries on without the baseline if it can't be read", async () => {
     const { saved } = await investigate({ baseline: () => Promise.reject(new Error("agent restarting")) });
     expect(saved).toMatchObject({ category: "healthy", generatedBy: "llm" });
+  });
+
+  it("counts the report against the visitor, and lets the rules write it once their share is gone", async () => {
+    const env = { RATE_LIMITER: limiterNamespace().ns } as unknown as Env;
+    for (let i = 1; i < LIMITS.aiCallsPerVisitorPerDay; i++) await guardModelCall(env, "198.51.100.1", true);
+    expect((await investigate({}, env)).saved.generatedBy).toBe("llm");
+    expect((await investigate({}, env)).saved.generatedBy).toBe("rules");
   });
 });

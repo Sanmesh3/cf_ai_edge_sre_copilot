@@ -8,6 +8,8 @@
 //   probe          key: visitor. Checks one visitor asks for, on any host.
 //   ai             key: visitor. Every Workers AI call: each step of a chat
 //                  reply, and each voice transcription.
+//   aiVisitorDaily key: visitor and UTC date. One visitor's share of aiDaily,
+//                  reports of their investigations included.
 //   aiDaily        key: the UTC date, which is when Workers AI's own quota resets. Every Workers AI call by anyone, reports included.
 //   investigation  key: visitor. Investigations started by hand or in chat.
 //   monitor        key: visitor. New monitors.
@@ -46,6 +48,7 @@ export const RULES = {
   site: { limit: LIMITS.probesPerSitePerMinute, periodSeconds: 60, reserved: LIMITS.reservedForMonitorsPerSite },
   probe: { limit: LIMITS.probesPerVisitorPerMinute, periodSeconds: 60 },
   ai: { limit: LIMITS.aiCallsPerMinute, periodSeconds: 60 },
+  aiVisitorDaily: { limit: LIMITS.aiCallsPerVisitorPerDay, periodSeconds: DAY },
   aiDaily: { limit: LIMITS.aiCallsPerDay, periodSeconds: DAY },
   investigation: { limit: LIMITS.investigationsPerMinute, periodSeconds: 60 },
   monitor: { limit: LIMITS.newMonitorsPerDay, periodSeconds: DAY },
@@ -129,15 +132,15 @@ export class LimitError extends Error {
   }
 }
 
-/** The day's Workers AI budget is used up: this app's cap, or the account's own quota. */
+/** The day's Workers AI budget is used up: the visitor's share, this app's cap, or the account's own quota. */
 export class DailyBudgetError extends LimitError {
   name = "DailyBudgetError";
-  constructor(now = Date.now()) {
+  constructor(now = Date.now(), whose: "visitor" | "demo" = "demo") {
     const seconds = Math.ceil((DAY * 1000 - (now % (DAY * 1000))) / 1000);
     const hours = Math.round(seconds / 3600);
     const wait = hours < 1 ? "in less than an hour" : `in about ${hours} ${hours === 1 ? "hour" : "hours"}`;
     super(
-      `This demo has used its free AI quota for today. Chat and voice are back at 00:00 UTC, ${wait}. Until then, the monitors and investigations in the side panel still work.`,
+      `${whose === "visitor" ? "You've used your share of this demo's free AI quota for today." : "This demo has used its free AI quota for today."} Chat and voice are back at 00:00 UTC, ${wait}. Until then, the monitors and investigations in the side panel still work.`,
       seconds
     );
   }
@@ -148,9 +151,13 @@ export function isQuotaError(err: unknown): boolean {
   return err instanceof Error && /daily free allocation|\bneurons\b/i.test(err.message);
 }
 
-/** Counts one Workers AI call, or throws LimitError. `visitor` is null when no visitor asked for it. */
-export async function guardModelCall(env: Env, visitor: string | null): Promise<void> {
-  if (visitor) {
+/**
+ * Counts one Workers AI call, or throws LimitError. `visitor` is null when it
+ * isn't known who asked. A report is written in the background, so it only
+ * counts against the daily limits, not the visitor's limit per minute.
+ */
+export async function guardModelCall(env: Env, visitor: string | null, background = false): Promise<void> {
+  if (visitor && !background) {
     const mine = await allow(env, "ai", `ip:${visitor}`);
     if (!mine.ok) {
       throw new LimitError(
@@ -160,6 +167,9 @@ export async function guardModelCall(env: Env, visitor: string | null): Promise<
     }
   }
   const today = new Date().toISOString().slice(0, 10);
+  if (visitor && !(await allow(env, "aiVisitorDaily", `ip:${visitor}:${today}`)).ok) {
+    throw new DailyBudgetError(Date.now(), "visitor");
+  }
   if (!(await allow(env, "aiDaily", today)).ok) throw new DailyBudgetError();
 }
 

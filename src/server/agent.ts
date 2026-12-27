@@ -555,7 +555,8 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       await this.#openInvestigation(
         monitor.url,
         `Monitor saw ${monitor.consecutiveFailures} consecutive failed checks (${reason}).`,
-        "monitor"
+        "monitor",
+        owner?.visitor ?? null
       );
       return "start";
     } catch (err) {
@@ -616,7 +617,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       );
     }
     // Only this agent opens incidents as "monitor", whatever a client sends.
-    return this.#openInvestigation(url, symptom, source === "chat" ? "chat" : "ui");
+    return this.#openInvestigation(url, symptom, source === "chat" ? "chat" : "ui", ip);
   }
 
   #requireSlot() {
@@ -626,7 +627,12 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     }
   }
 
-  async #openInvestigation(url: string, symptom: string, source: Incident["source"]): Promise<Incident> {
+  async #openInvestigation(
+    url: string,
+    symptom: string,
+    source: Incident["source"],
+    visitor: string | null
+  ): Promise<Incident> {
     this.#requireSlot();
     // Saved with the incident before the workflow exists, so that a restart in
     // between leaves an incident whose workflow can be looked up.
@@ -647,7 +653,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     this.#upsertIncident(incident);
 
     try {
-      const params: InvestigationParams = { incidentId: incident.id, url, symptom: incident.symptom };
+      const params: InvestigationParams = { incidentId: incident.id, url, symptom: incident.symptom, visitor };
       await this.runWorkflow(WORKFLOW, params, { id: workflowId, metadata: { incidentId: incident.id } });
       await this.#scheduleInvestigationCheck();
     } catch (err) {
