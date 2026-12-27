@@ -145,8 +145,9 @@ describe("applyCheck", () => {
   });
 
   it("reports a recovery when a down host answers again", () => {
-    const [out] = run(monitor({ consecutiveFailures: 2 }), [result(200)]);
-    expect(out.event).toEqual({ kind: "recovered" });
+    const [out] = run(monitor({ consecutiveFailures: 2, downSince: 5 }), [result(200)]);
+    expect(out.event).toEqual({ kind: "recovered", downSince: 5 });
+    expect(out.monitor.downSince).toBeNull();
     expect(out.monitor.consecutiveFailures).toBe(0);
   });
 
@@ -154,7 +155,7 @@ describe("applyCheck", () => {
     const outs = run(monitor({ consecutiveFailures: 2 }), [result(429), result(200)]);
     expect(outs[0].event?.kind).toBe("rate-limited");
     expect(outs[0].monitor.consecutiveFailures).toBe(2);
-    expect(outs[1].event).toEqual({ kind: "recovered" });
+    expect(outs[1].event).toMatchObject({ kind: "recovered" });
   });
 
   it("marks slow answers degraded, not failed", () => {

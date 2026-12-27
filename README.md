@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-106_passing-2EA44F?logo=vitest&logoColor=white" alt="106 tests passing" />
+<img src="https://img.shields.io/badge/tests-119_passing-2EA44F?logo=vitest&logoColor=white" alt="119 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Run it locally](#run-it-locally) · [Design notes](#design-notes) · [Prompt history](PROMPTS.md)
 
@@ -120,6 +120,10 @@ flowchart TB
 
 A single `scheduleEvery(60, "runMonitorChecks")` drives all monitors. Each monitor has its own interval (1 to 60 minutes), and the callback checks only the ones that are due. Every result goes into the `checks` table. After 2 consecutive failures the agent sends a critical alert to the UI and starts an investigation automatically. When the endpoint comes back, the open incident is marked resolved, and the alert says how long it was down.
 
+The monitor remembers when the failures began, so the reported downtime starts at the first failed check. An incident opened during the outage counts as covering it; an older one that nobody closed doesn't. If two investigations are already running, the new one waits and starts when a slot is free.
+
+"Down" means no response or a 5xx. A 4xx shows as `degraded` with one warning, because the server is up and rejected the request, and it doesn't count against uptime.
+
 A host that answers with HTTP 429 or a bot challenge gets the status `limited`, not `down`. It doesn't count toward the 2 failures, and the monitor backs off: the next check waits twice the interval, doubling for each limited check in a row, never sooner than the server's `Retry-After` and never longer than an hour.
 
 ### Investigations
@@ -173,11 +177,11 @@ To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 106 unit tests: target validation, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
+| `npm test` | 119 unit tests: target validation, the agent's monitor and incident wiring, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 
-The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The parts that only run inside Cloudflare's runtime, the Workflow's steps and the agent's wiring, were checked against the deployed app.
+The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The `SreAgent` tests run the real class over a small stand-in for the Agents SDK base class. The parts that only run inside Cloudflare's runtime, such as the Workflow's steps, were checked against the deployed app.
 
 ### Rate limiting
 
@@ -210,7 +214,8 @@ I first used the [Workers Rate Limiting](https://developers.cloudflare.com/worke
 - Triage runs before the LLM. Rules decide the severity and category, and the model explains them. That keeps the report tied to measured values and gives a useful fallback.
 - Llama 3.3 on Workers AI has a 24k-token context window. Tool results are trimmed to the fields that matter, only the last 16 messages go to the model, and older tool calls are pruned.
 - Outbound requests are restricted: targets must be public hostnames over http or https on ports 80, 443, 8080 or 8443. IP literals, `localhost`, `.local`, `.internal` and similar names are refused, and so are URLs with credentials. Every redirect is re-checked against the same rules. Response bodies are never read, except for the small `/cdn-cgi/trace` text.
-- Limits per session: 5 monitors, 1 to 60 minute intervals, monitors expire after 24 hours, at most 2 investigations at once, 20 incidents kept, and 7 days of check history. The rate limits above apply on top of these.
+- Clients can't write agent state. The Agents SDK allows it by default, which would skip the URL checks and the limits below, so `SreAgent` rejects it in `validateStateChange`. All changes go through its callable methods.
+- Limits per session: 5 monitors, 1 to 60 minute intervals, monitors expire after 24 hours (adding one again renews it), at most 2 investigations at once, 20 incidents kept, and 7 days of check history. The rate limits above apply on top of these.
 - Voice moved from the Web Speech API to Whisper. Web Speech sends audio to the browser vendor's speech service: it worked on my phone but failed on a desktop Chrome, and Firefox doesn't have it. Recording with `MediaRecorder` and transcribing on Workers AI works in every current browser, keeps the audio on Cloudflare, and shows a clear message when the microphone is blocked. Clips are capped at 30 seconds in the browser and 2 MB on the server, and `/api/transcribe` accepts posts only from the app's own page.
 - Sessions are a random ID stored in `localStorage` that names the Durable Object. There's no login, so anyone who has the ID could connect to that session. That's fine for a demo. A real deployment would put Cloudflare Access or proper auth in front.
 - All measurements come from the colo the Worker runs in, not from a global probe network. The colo is reported with every check so you know where a measurement came from.

@@ -1,10 +1,13 @@
 import { fileURLToPath } from "node:url";
+import agents from "agents/vite";
 import { defineConfig } from "vitest/config";
 
 // Unit tests cover the diagnostic, validation, triage, monitoring and rate
 // limiting logic, and the transcribe endpoint. They run in Node and don't
 // need a Cloudflare account.
 export default defineConfig({
+  // Compiles the @callable() decorators, so agent.test.ts can load the real SreAgent.
+  plugins: [agents()],
   resolve: {
     alias: {
       // The real module only exists inside workerd. The stub provides the

@@ -19,6 +19,10 @@ export interface Monitor {
   lastColo: string | null;
   lastError: string | null;
   consecutiveFailures: number;
+  /** When the current run of failed checks began. Null while the host answers. */
+  downSince?: number | null;
+  /** The outage still needs an investigation that couldn't start yet. Retried every minute. */
+  investigationPending?: boolean;
   /** Rate-limited checks in a row. Each one doubles the wait before the next check. */
   limitedStreak?: number;
   /** While a host is rate-limiting us, don't check it again before this time. */

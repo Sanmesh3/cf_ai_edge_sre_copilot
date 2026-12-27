@@ -61,6 +61,15 @@ describe("DNS over HTTPS", () => {
 });
 
 describe("httpCheck", () => {
+  it("refuses a disallowed target without fetching it", async () => {
+    const { fetcher, calls } = fakeFetch({});
+    for (const url of ["http://localhost:8080/", "http://10.0.0.1/", "https://example.com:5198/"]) {
+      const r = await httpCheck(url, { fetcher });
+      expect(r).toMatchObject({ ok: false, status: null, error: expect.stringContaining("not allowed") });
+    }
+    expect(calls).toEqual([]);
+  });
+
   it("follows redirects and extracts colo from cf-ray", async () => {
     const { fetcher } = fakeFetch({
       "https://example.com/": () =>

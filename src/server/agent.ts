@@ -28,7 +28,7 @@ import {
   type Monitor
 } from "../shared/types";
 import { httpCheck, type HttpCheckResult } from "./diagnostics";
-import { applyCheck, isDue, RecentResults } from "./monitoring";
+import { applyCheck, isDue, outageAction, RecentResults } from "./monitoring";
 import { chatSystemPrompt } from "./prompts";
 import { allow, ProbeLimitError } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
@@ -51,6 +51,17 @@ function describeError(error: unknown): string {
   return (cause && cause !== msg ? `${msg} (${cause})` : msg).slice(0, 200);
 }
 
+/** What the "is DOWN" alert says about the investigation. */
+const OUTAGE_NOTE = {
+  start: "Starting an investigation.",
+  covered: "An investigation for this outage is already open.",
+  wait: "An investigation will start as soon as a slot is free.",
+  failed: "The investigation couldn't start."
+} as const;
+
+/** An investigation can't start right now because of a limit. Worth trying again later. */
+class InvestigationLimitError extends Error {}
+
 /** A chat reply that doesn't come from the model, e.g. when a visitor is rate-limited. */
 function plainReply(text: string): Response {
   const id = crypto.randomUUID();
@@ -68,6 +79,15 @@ function plainReply(text: string): Response {
 export class SreAgent extends AIChatAgent<Env, AgentState> {
   initialState: AgentState = { monitors: [], incidents: [] };
   maxPersistedMessages = 80;
+
+  /**
+   * The Agents SDK lets any connected client replace the agent's state by
+   * default. Here that would skip the URL checks, the monitor cap and the
+   * expiry, so clients can only change state through the @callable methods.
+   */
+  validateStateChange(_next: AgentState, source: Connection | "server") {
+    if (source !== "server") throw new Error("Clients can't write agent state directly.");
+  }
 
   #tablesReady = false;
 
@@ -226,10 +246,13 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
 
     const existing = this.state.monitors.find((m) => m.url === url);
     if (existing) {
-      this.#setMonitors(
-        this.state.monitors.map((m) => (m.url === url ? { ...m, intervalMinutes: interval } : m))
-      );
-      return { ...existing, intervalMinutes: interval };
+      // Asking again renews the monitor for another full period.
+      const renewed = {
+        intervalMinutes: interval,
+        expiresAt: Date.now() + LIMITS.monitorTtlHours * 3_600_000
+      };
+      this.#patchMonitor(existing.id, renewed);
+      return { ...existing, ...renewed };
     }
     if (this.state.monitors.length >= LIMITS.maxMonitors) {
       throw new Error(`You can watch up to ${LIMITS.maxMonitors} endpoints. Remove one first.`);
@@ -249,6 +272,8 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       lastColo: null,
       lastError: null,
       consecutiveFailures: 0,
+      downSince: null,
+      investigationPending: false,
       limitedStreak: 0,
       backoffUntil: null
     };
@@ -328,6 +353,11 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       await this.#applyMonitorResult(m.id, result);
     }
 
+    // Outages that had to wait for a free investigation slot.
+    for (const m of this.state.monitors) {
+      if (m.investigationPending && m.lastStatus === "down") await this.#investigateOutage(m.id);
+    }
+
     this.#ensureTables();
     const cutoff = now - LIMITS.checkRetentionDays * 86_400_000;
     this.sql`DELETE FROM checks WHERE ts < ${cutoff}`;
@@ -352,41 +382,68 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
         detail: `HTTP ${result.status}: the site answered, so it's up. Checking less often (next in ${Math.round(event.waitMs / 60_000)} min) until it stops.`
       });
     } else if (event.kind === "down") {
+      const outcome = await this.#investigateOutage(monitorId);
       this.#alert({
         type: "alert",
         level: "critical",
         title: `${monitor.url} is DOWN`,
-        detail: `${event.failures} consecutive failed checks (${event.reason}). Starting an investigation.`
+        detail: `${event.failures} consecutive failed checks (${event.reason}). ${OUTAGE_NOTE[outcome]}`
       });
-      const alreadyOpen = this.state.incidents.some(
-        (i) => i.url === monitor.url && (i.status === "investigating" || i.status === "analyzed")
-      );
-      if (!alreadyOpen) {
-        try {
-          await this.startInvestigation(
-            monitor.url,
-            `Monitor saw ${event.failures} consecutive failed checks (${event.reason}).`,
-            "monitor"
-          );
-        } catch (err) {
-          console.error("auto-investigation failed to start", err);
-        }
-      }
+    } else if (event.kind === "rejected") {
+      this.#alert({
+        type: "alert",
+        level: "warning",
+        title: `${monitor.url} is rejecting requests`,
+        detail: `${event.reason}. The server is up, so this isn't counted as an outage. Check the path, auth or access rules.`
+      });
     } else {
       const open = this.state.incidents.filter(
         (i) => i.url === monitor.url && i.status !== "resolved" && i.status !== "failed"
       );
-      const since = open.length ? Math.min(...open.map((i) => i.openedAt)) : null;
       for (const i of open) this.#patchIncident(i.id, { status: "resolved", resolvedAt: Date.now() });
       this.#alert({
         type: "alert",
         level: "success",
         title: `${monitor.url} recovered`,
-        detail: since
-          ? `Back up after ${Math.max(1, Math.round((Date.now() - since) / 60_000))} min (HTTP ${result.status}, ${result.latencyMs} ms).`
+        detail: event.downSince !== null
+          ? `Back up after ${Math.max(1, Math.round((result.checkedAt - event.downSince) / 60_000))} min (HTTP ${result.status}, ${result.latencyMs} ms).`
           : `HTTP ${result.status}, ${result.latencyMs} ms.`
       });
     }
+  }
+
+  /**
+   * Opens an investigation for a monitor's current outage, unless one already
+   * covers it. If a limit is in the way, the monitor is marked and
+   * runMonitorChecks tries again every minute until it starts or recovers.
+   */
+  async #investigateOutage(monitorId: string): Promise<keyof typeof OUTAGE_NOTE> {
+    const monitor = this.state.monitors.find((m) => m.id === monitorId);
+    if (!monitor) return "failed";
+    const action = outageAction(this.state.incidents, monitor.url, monitor.downSince ?? Date.now());
+    this.#patchMonitor(monitorId, { investigationPending: action === "wait" });
+    if (action !== "start") return action;
+
+    const reason = monitor.lastError ?? `HTTP ${monitor.lastHttpStatus}`;
+    try {
+      await this.startInvestigation(
+        monitor.url,
+        `Monitor saw ${monitor.consecutiveFailures} consecutive failed checks (${reason}).`,
+        "monitor"
+      );
+      return "start";
+    } catch (err) {
+      if (err instanceof InvestigationLimitError) {
+        this.#patchMonitor(monitorId, { investigationPending: true });
+        return "wait";
+      }
+      console.error("auto-investigation failed to start", err);
+      return "failed";
+    }
+  }
+
+  #patchMonitor(id: string, patch: Partial<Monitor>) {
+    this.#setMonitors(this.state.monitors.map((m) => (m.id === id ? { ...m, ...patch } : m)));
   }
 
   #setMonitors(monitors: Monitor[]) {
@@ -420,14 +477,14 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     const ip = this.#callerIp();
     const limited = ip ? await allow(this.env, "investigation", `ip:${ip}`) : null;
     if (limited && !limited.ok) {
-      throw new Error(
+      throw new InvestigationLimitError(
         `You've started ${LIMITS.investigationsPerMinute} investigations in the last minute. Try again in ${limited.retryAfterSeconds} s.`
       );
     }
 
     const running = this.state.incidents.filter((i) => i.status === "investigating").length;
     if (running >= LIMITS.maxConcurrentInvestigations) {
-      throw new Error(
+      throw new InvestigationLimitError(
         `${running} investigations are already running. Wait for one to finish first.`
       );
     }

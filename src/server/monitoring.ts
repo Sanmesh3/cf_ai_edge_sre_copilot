@@ -3,18 +3,27 @@
 // sliding window and the short-lived check cache. No I/O, so they are easy to
 // unit test. The agent and the RateLimiter Durable Object only wire them up.
 
-import { LIMITS, type Monitor, type MonitorStatus } from "../shared/types";
+import { LIMITS, type Incident, type Monitor, type MonitorStatus } from "../shared/types";
 import type { HttpCheckResult } from "./diagnostics";
 
 export const SLOW_MS = 2000;
 /** Lets a monitor run when the minute alarm fires slightly early. */
 export const DUE_TOLERANCE_MS = 15_000;
 
+/**
+ * Whether a check result means the host is down: no HTTP response, or a
+ * server error. A 4xx means the server is up and rejected this request, which
+ * is what verdict() tells the chat model too.
+ */
+export function isOutage(status: number | null): boolean {
+  return status === null || status >= 500;
+}
+
 export function classify(r: HttpCheckResult): MonitorStatus {
   // A rate-limited probe proves the host is up but tells us nothing else,
   // so it gets its own status instead of counting as a failure.
   if (r.throttled) return "limited";
-  if (!r.ok) return "down";
+  if (!r.ok) return isOutage(r.status) ? "down" : "degraded";
   return r.latencyMs >= SLOW_MS ? "degraded" : "up";
 }
 
@@ -43,8 +52,10 @@ export type MonitorEvent =
   | { kind: "rate-limited"; waitMs: number }
   /** Just reached the failure threshold: alert and investigate. */
   | { kind: "down"; failures: number; reason: string }
+  /** The server is up but started rejecting the request (a 4xx, or a redirect we won't follow). */
+  | { kind: "rejected"; reason: string }
   /** Was past the failure threshold and now answers again. */
-  | { kind: "recovered" };
+  | { kind: "recovered"; downSince: number | null };
 
 /**
  * A monitor's state after one check, and the event it triggers, if any.
@@ -77,14 +88,41 @@ export function applyCheck(monitor: Monitor, r: HttpCheckResult): { monitor: Mon
     ...seen,
     lastError: r.error ?? null,
     consecutiveFailures: failures,
+    downSince: status === "down" ? (monitor.downSince ?? r.checkedAt) : null,
+    investigationPending: status === "down" ? (monitor.investigationPending ?? false) : false,
     limitedStreak: 0,
     backoffUntil: null
   };
   if (failures === LIMITS.failuresBeforeIncident) {
     return { monitor: next, event: { kind: "down", failures, reason: r.error ?? `HTTP ${r.status}` } };
   }
-  if (wasDown && status !== "down") return { monitor: next, event: { kind: "recovered" } };
+  if (wasDown && status !== "down") {
+    return { monitor: next, event: { kind: "recovered", downSince: monitor.downSince ?? null } };
+  }
+  // Warn once when an endpoint starts returning a 4xx, not on every check.
+  const rejectedBefore =
+    monitor.lastHttpStatus !== null && monitor.lastHttpStatus >= 300 && monitor.lastStatus === "degraded";
+  if (status === "degraded" && !r.ok && !rejectedBefore) {
+    return { monitor: next, event: { kind: "rejected", reason: r.error ?? `HTTP ${r.status}` } };
+  }
   return { monitor: next, event: null };
+}
+
+/**
+ * What to do about investigating an outage that began at `downSince`:
+ * - "covered": an incident opened during this outage already handles it.
+ * - "wait": an investigation from before the outage is still running for this
+ *   URL. It may have seen a healthy host, so decide once it finishes.
+ * - "start": nothing covers it. Older incidents that nobody closed don't count.
+ */
+export function outageAction(
+  incidents: Incident[],
+  url: string,
+  downSince: number
+): "covered" | "wait" | "start" {
+  const same = incidents.filter((i) => i.url === url && i.status !== "failed");
+  if (same.some((i) => i.openedAt >= downSince)) return "covered";
+  return same.some((i) => i.status === "investigating") ? "wait" : "start";
 }
 
 /**

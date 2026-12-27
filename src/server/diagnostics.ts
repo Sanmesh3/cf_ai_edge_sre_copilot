@@ -233,6 +233,11 @@ export async function httpCheck(
     error
   });
 
+  // Callers validate too. Checking here as well means no path can probe a
+  // private or disallowed target, wherever the URL came from.
+  const target = normalizeTarget(rawUrl);
+  if (!target.ok) return fail(`Target not allowed: ${target.reason}`);
+
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
       const res = await fetcher(current, {

@@ -66,6 +66,13 @@ describe("POST /api/transcribe", () => {
     expect(ai).not.toHaveBeenCalled();
   });
 
+  it("refuses an opaque origin (the string \"null\") instead of crashing", async () => {
+    const { env, ai } = setup();
+    const res = await transcribe(post(CLIP, { origin: "null" }), env);
+    expect(res.status).toBe(403);
+    expect(ai).not.toHaveBeenCalled();
+  });
+
   it("only accepts POST", async () => {
     const { env } = setup();
     const res = await transcribe(new Request(`${APP}/api/transcribe`), env);

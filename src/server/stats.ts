@@ -1,5 +1,7 @@
 // Summaries over the SQLite check history.
 
+import { isOutage } from "./monitoring";
+
 export interface CheckRow {
   ts: number;
   ok: number; // SQLite has no boolean type: 1 or 0
@@ -19,7 +21,10 @@ export interface CheckSummary {
   checks: number;
   /** Checks the host rate-limited. Left out of uptime and latency. */
   rateLimited: number;
+  /** Checks with no response or a server error. */
   failures: number;
+  /** Checks the server answered but rejected (4xx). They count as up. */
+  rejected: number;
   uptimePct: number | null;
   p50LatencyMs: number | null;
   p95LatencyMs: number | null;
@@ -43,7 +48,7 @@ export function summarizeChecks(rows: CheckRow[], windowHours: number): CheckSum
   const latencies = measured
     .filter((r) => r.ok === 1 && r.latency_ms !== null)
     .map((r) => r.latency_ms as number);
-  const failures = measured.filter((r) => r.ok !== 1);
+  const failures = measured.filter((r) => r.ok !== 1 && isOutage(r.status));
   const last = failures.reduce<CheckRow | null>(
     (acc, r) => (acc === null || r.ts > acc.ts ? r : acc),
     null
@@ -57,6 +62,7 @@ export function summarizeChecks(rows: CheckRow[], windowHours: number): CheckSum
     checks: rows.length,
     rateLimited: rows.length - measured.length,
     failures: failures.length,
+    rejected: measured.filter((r) => r.ok !== 1).length - failures.length,
     uptimePct:
       measured.length === 0
         ? null

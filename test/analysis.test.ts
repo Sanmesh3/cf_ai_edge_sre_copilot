@@ -129,6 +129,15 @@ describe("stats", () => {
     expect(percentile([], 50)).toBeNull();
   });
 
+  it("counts a 4xx as rejected, not as downtime", () => {
+    const row = (status: number | null, ts: number) => ({
+      ts, ok: status === 200 ? 1 : 0, status, latency_ms: 50, colo: "LAX", error: null
+    });
+    const s = summarizeChecks([row(200, 1), row(404, 2), row(403, 3), row(503, 4)], 24);
+    expect(s).toMatchObject({ failures: 1, rejected: 2, uptimePct: 75 });
+    expect(s.lastFailure?.status).toBe(503);
+  });
+
   it("summarizes uptime and the last failure", () => {
     const s = summarizeChecks(
       [

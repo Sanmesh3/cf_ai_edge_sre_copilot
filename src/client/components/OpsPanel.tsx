@@ -216,8 +216,8 @@ function Sparkline({ rows }: { rows: CheckRow[] }) {
       <polyline points={points.join(" ")} fill="none" stroke="rgb(251 146 60 / 0.8)" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
       {rows.map((r, i) =>
         r.ok ? null : (
-          // violet: rate-limited (the host answered), red: a real failure
-          <circle key={i} cx={i * step} cy={h - 4} r="2.5" fill={r.throttled ? "rgb(167 139 250)" : "rgb(239 68 68)"} />
+          // violet: rate-limited, amber: a 4xx (the host answered both times), red: a real failure
+          <circle key={i} cx={i * step} cy={h - 4} r="2.5" fill={r.throttled ? "rgb(167 139 250)" : r.status !== null && r.status < 500 ? "rgb(251 191 36)" : "rgb(239 68 68)"} />
         )
       )}
     </svg>

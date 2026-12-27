@@ -20,9 +20,10 @@ export async function transcribe(request: Request, env: Env): Promise<Response> 
   if (request.method !== "POST") return fail(405, "Use POST.");
 
   // Browsers always send Origin on a cross-site POST. Refuse other sites'
-  // pages so they can't spend this app's Workers AI quota.
+  // pages so they can't spend this app's Workers AI quota. Sandboxed frames
+  // send the literal string "null", which isn't a URL and is refused too.
   const origin = request.headers.get("origin");
-  if (origin && new URL(origin).host !== new URL(request.url).host) {
+  if (origin && (!URL.canParse(origin) || new URL(origin).host !== new URL(request.url).host)) {
     return fail(403, "Only this app's own page can send audio here.");
   }
 
