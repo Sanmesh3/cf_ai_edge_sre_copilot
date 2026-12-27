@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-138_passing-2EA44F?logo=vitest&logoColor=white" alt="138 tests passing" />
+<img src="https://img.shields.io/badge/tests-139_passing-2EA44F?logo=vitest&logoColor=white" alt="139 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Run it locally](#run-it-locally) · [Design notes](#design-notes) · [Prompt history](PROMPTS.md)
 
@@ -177,7 +177,7 @@ To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 138 unit tests: target validation, the agent's monitor and incident wiring, the investigation Workflow, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
+| `npm test` | 139 unit tests: target validation, the agent's monitor and incident wiring, the investigation Workflow, probes with a stubbed `fetch`, monitor state and backoff, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 

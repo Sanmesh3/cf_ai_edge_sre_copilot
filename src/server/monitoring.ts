@@ -144,6 +144,16 @@ export function findMonitors(monitors: Monitor[], input: string): Monitor[] {
 }
 
 /**
+ * Whether the user's message names hosts, but not this one. The model sees
+ * the watch list, so asked to stop "example.com" it may pass the watched
+ * "www.example.com" instead. "Stop it" or "yes" names no host, so it passes.
+ */
+export function namesOtherHost(userText: string, hostname: string): boolean {
+  const named: string[] = userText.toLowerCase().match(/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:xn--[a-z0-9-]+|[a-z]{2,})/g) ?? [];
+  return named.length > 0 && !named.includes(hostname);
+}
+
+/**
  * Recent HTTP check results by URL. Chat reuses a result from the last few
  * seconds when the model asks for the same URL twice, instead of probing the
  * site again. Holds at most `maxSize` URLs, dropping the oldest first.

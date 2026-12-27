@@ -15,6 +15,7 @@ vi.mock("@cloudflare/ai-chat", () => ({
   AIChatAgent: class {
     state: AgentState = { monitors: [], incidents: [] };
     alerts: AlertMessage[] = [];
+    messages: unknown[] = [];
     constructor(
       public ctx: unknown,
       public env: unknown
@@ -196,6 +197,23 @@ describe("removeMonitorByUrl", () => {
       expect(await agent.removeMonitorByUrl(input)).toHaveProperty("error");
     }
     expect(agent.state.monitors).toHaveLength(1);
+  });
+
+  it("checks the model's choice against what the user wrote", async () => {
+    const url = "https://www.example.com/";
+    const { agent } = setup({ monitors: [mon("a", url)] });
+    const say = (text: string) => {
+      agent.messages = [{ id: "1", role: "user", parts: [{ type: "text", text }] }];
+    };
+    say("Stop watching example.com");
+    expect(await agent.removeMonitorByUrl(url)).toMatchObject({ error: expect.stringContaining("Ask whether") });
+    expect(agent.state.monitors).toHaveLength(1);
+    say("yes, that one");
+    expect(await agent.removeMonitorByUrl(url)).toEqual({ stopped: url });
+
+    agent.setState({ ...agent.state, monitors: [mon("a", url)] });
+    say("Stop watching https://WWW.example.com/, please.");
+    expect(await agent.removeMonitorByUrl(url)).toEqual({ stopped: url });
   });
 
   it("finds a monitor by host alone or with the other scheme", async () => {

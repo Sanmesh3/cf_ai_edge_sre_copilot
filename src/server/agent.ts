@@ -28,7 +28,7 @@ import {
   type Monitor
 } from "../shared/types";
 import { edgeTrace, httpCheck, type HttpCheckResult, type TraceResult } from "./diagnostics";
-import { applyCheck, findMonitors, isDue, outageAction, RecentResults } from "./monitoring";
+import { applyCheck, findMonitors, isDue, namesOtherHost, outageAction, RecentResults } from "./monitoring";
 import { chatSystemPrompt } from "./prompts";
 import { allow, guardHost, ProbeLimitError } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
@@ -303,10 +303,20 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     return this.state.monitors.length < before;
   }
 
+  #lastUserText(): string {
+    const last = this.messages.filter((m) => m.role === "user").at(-1);
+    return last?.parts.map((p) => (p.type === "text" ? p.text : "")).join(" ") ?? "";
+  }
+
   /** Removes the monitor the user named. Refuses to guess when it's unclear which one. */
   async removeMonitorByUrl(rawUrl: string): Promise<{ stopped: string } | { error: string }> {
     const matches = findMonitors(this.state.monitors, rawUrl);
     if (matches.length === 1) {
+      if (namesOtherHost(this.#lastUserText(), new URL(matches[0].url).hostname)) {
+        return {
+          error: `Nothing was removed. The user named a different host than ${matches[0].url}. Ask whether they mean that one.`
+        };
+      }
       await this.removeMonitor(matches[0].id);
       return { stopped: matches[0].url };
     }
