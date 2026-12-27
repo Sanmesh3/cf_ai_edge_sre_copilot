@@ -155,3 +155,23 @@ Two early attempts ended with "Didn't hear anything." Claude logged the app's ow
 There are 106 tests now, up from 54. To check they catch real bugs, Claude broke the code on purpose in five places (a 429 handled like any other status, the origin check removed, the limiter failing closed, hits not saved to storage, no stop after a pause), and the suite failed every time. The Workflow's probe loop and the Durable Object wiring only run inside Cloudflare's runtime, so they were checked live instead: after redeploying, a google.com monitor showed `limited` with "Next check in 10 min", and "Check now" moved that to 20 minutes without a second warning.
 
 While splitting out the voice code, Claude also made the blocked-mic message more specific. When macOS itself blocks the browser, Chrome's error says "Permission denied by system", and the app now points straight to System Settings and says to reopen the browser.
+
+### Prompt 12
+
+> Explore this code base: https://github.com/Sanmesh3/cf_ai_edge_sre_copilot. Tell me what can be improved, what functionalities are offered, what can be added?
+
+Claude read the code, ran the tests, and reproduced seven bugs against a local offline copy. Most were in the code connecting monitors, incidents and alerts, which had no tests. It also suggested additions, such as alerts outside the browser tab, checks from several regions, and CI.
+
+### Prompt 13
+
+> fix the seven bugs in your local copy, with a regression test for each. Push & deploy as well.
+
+1. **Clients could overwrite agent state.** The Agents SDK allows it by default, which skipped the URL checks, the monitor cap and the expiry. `validateStateChange` now rejects client writes, and `httpCheck` validates its own target.
+2. **An old open incident blocked new investigations.** Only an incident opened during the current outage counts now.
+3. **Downtime was measured from the oldest open incident.** Monitors now store `downSince`, the time of the first failed check.
+4. **An outage was never investigated if two investigations were already running.** It now waits and retries every minute.
+5. **A 4xx was reported as down.** It now shows as `degraded` with one warning, and uptime stats don't count it as a failure.
+6. **Adding a watched URL again didn't renew its 24 hours.** Now it does.
+7. **`Origin: null` crashed `/api/transcribe` with a 500.** It now gets a 403.
+
+The new `test/agent.test.ts` runs the real `SreAgent` class over a stand-in for the SDK base class. There are 119 tests, up from 106. Run against the old code, the new tests failed for all seven bugs. After deploying, a script confirmed on the live app that client state writes are rejected, a 404 shows as degraded, re-adding a monitor renews it, and `Origin: null` gets a 403. The other three fixes are covered by the unit tests.
