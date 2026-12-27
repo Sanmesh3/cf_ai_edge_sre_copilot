@@ -181,7 +181,7 @@ To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies 
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 
-The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The `SreAgent` tests run the real class over a small stand-in for the Agents SDK base class. The `IncidentWorkflow` tests do the same with steps that run immediately. Durable step storage, scheduling and the model's answers only exist on Cloudflare, so those were checked against the deployed app.
+The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The `SreAgent` tests run the real class over a small stand-in for the Agents SDK base class. The `IncidentWorkflow` tests do the same with steps that run immediately. Durable step storage, scheduling and the model's answers only exist on Cloudflare, so those were checked against the deployed app. GitHub Actions runs the typecheck, tests and build on every push.
 
 ### Rate limiting
 

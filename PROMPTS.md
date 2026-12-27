@@ -185,6 +185,6 @@ The new `test/agent.test.ts` runs the real `SreAgent` class over a stand-in for 
 - **Failed edge traces.** Reports said "not proxied by Cloudflare" when the trace had failed. They say unknown now.
 - **Prompt injection.** Text from checked sites is cut short, stripped of control characters and described as data in both prompts, and replies never load images. This lowers the risk but doesn't remove it.
 - **Chat scrolling.** New text only scrolls the chat while you're at the bottom. Claude checked this in headless Chrome with a growing reply.
-- **Project setup.** There are tests for `IncidentWorkflow` and an MIT license.
+- **Project setup.** GitHub Actions runs the typecheck, tests and build. There are tests for `IncidentWorkflow` and an MIT license.
 
 Testing the deployed chat found something the unit tests had missed: asked to stop watching example.com, Llama saw `www.example.com` in the watch list and passed that instead. The agent now compares the model's choice with the hosts in the user's message, and refuses if they differ. After redeploying, the app kept the monitor, said what it was watching, and removed it after a "yes". There are 139 tests, up from 119.
