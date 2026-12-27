@@ -250,10 +250,6 @@ wrangler.jsonc      bindings: AI, Durable Objects, Workflow, assets
 
 </details>
 
-## AI-assisted development
-
-I built this with Claude Code. The interface follows the [unslop](https://github.com/heydamir/unslop) design skill by Damir Sokolovsky ([@heydamir](https://x.com/heydamir)), CC BY 4.0. My prompts are in [PROMPTS.md](PROMPTS.md), and the prompts the app itself sends to Llama 3.3 are in [`src/server/prompts.ts`](src/server/prompts.ts).
-
 ## License
 
 [MIT](LICENSE)
