@@ -175,3 +175,16 @@ Claude read the code, ran the tests, and reproduced seven bugs against a local o
 7. **`Origin: null` crashed `/api/transcribe` with a 500.** It now gets a 403.
 
 The new `test/agent.test.ts` runs the real `SreAgent` class over a stand-in for the SDK base class. There are 119 tests, up from 106. Run against the old code, the new tests failed for all seven bugs. After deploying, a script confirmed on the live app that client state writes are rejected, a 404 shows as degraded, re-adding a monitor renews it, and `Origin: null` gets a 403. The other three fixes are covered by the unit tests.
+
+### Prompt 14
+
+> Then fix all the smaller issues also. Push & deploy.
+
+- **Per-host limit.** Edge traces and redirect hops didn't count toward it. Every request to a target counts now, and `a.com.` shares a budget with `a.com`.
+- **Wrong monitor removed.** "Unwatch example.com" could remove `api.example.com` through a substring match. The match is exact now, and the app asks when several fit.
+- **Failed edge traces.** Reports said "not proxied by Cloudflare" when the trace had failed. They say unknown now.
+- **Prompt injection.** Text from checked sites is cut short, stripped of control characters and described as data in both prompts, and replies never load images. This lowers the risk but doesn't remove it.
+- **Chat scrolling.** New text only scrolls the chat while you're at the bottom. Claude checked this in headless Chrome with a growing reply.
+- **Project setup.** There are tests for `IncidentWorkflow` and an MIT license.
+
+Testing the deployed chat found something the unit tests had missed: asked to stop watching example.com, Llama saw `www.example.com` in the watch list and passed that instead. The agent now compares the model's choice with the hosts in the user's message, and refuses if they differ. After redeploying, the app kept the monitor, said what it was watching, and removed it after a "yes". There are 139 tests, up from 119.
