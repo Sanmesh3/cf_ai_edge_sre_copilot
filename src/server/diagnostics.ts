@@ -201,6 +201,22 @@ export function isThrottled(status: number | null, headers: Record<string, strin
   return (status === 403 || status === 503) && headers["cf-mitigated"]?.toLowerCase() === "challenge";
 }
 
+/**
+ * Statuses Cloudflare's network makes up when it can't get a proper answer
+ * from the server. A Worker's fetch() gets them for any host, so they only
+ * mean "Cloudflare to origin" when the host is proxied by Cloudflare.
+ */
+export const EDGE_ERRORS: Record<number, string> = {
+  520: "the server sent an empty or invalid response",
+  521: "the server refused the connection",
+  522: "the connection to the server timed out",
+  523: "the server couldn't be reached",
+  524: "the server accepted the connection but took too long to answer",
+  525: "the TLS handshake with the server failed",
+  526: "the server's TLS certificate is invalid or expired",
+  530: "the server's address couldn't be resolved or reached"
+};
+
 /** "8f1c2a3b4d5e6f70-SJC" -> "SJC" */
 export function coloFromRay(ray: string | null): string | null {
   if (!ray) return null;
@@ -222,17 +238,21 @@ export async function httpCheck(
   const started = Date.now();
   const redirects: HttpHop[] = [];
   let current = rawUrl;
+  // Only time spent on the site's own requests. The rate limiter runs between
+  // them and may be on another continent.
+  let latencyMs = 0;
+  let colo: string | null = null;
 
   const fail = (error: string, status: number | null = null): HttpCheckResult => ({
     url: rawUrl,
     finalUrl: current,
     ok: false,
     status,
-    latencyMs: Date.now() - started,
+    latencyMs,
     redirects,
     headers: {},
     cfRay: null,
-    colo: null,
+    colo,
     reachable: status !== null,
     throttled: false,
     retryAfterSeconds: null,
@@ -248,14 +268,24 @@ export async function httpCheck(
   try {
     for (let hop = 0; hop <= maxRedirects; hop++) {
       await guard?.(new URL(current).hostname);
-      const res = await fetcher(current, {
-        method: "GET",
-        redirect: "manual",
-        headers: { "user-agent": USER_AGENT, accept: "*/*" },
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-      // We only need status and headers. Release the body right away.
-      await res.body?.cancel();
+      const sent = Date.now();
+      let res: Response;
+      try {
+        res = await fetcher(current, {
+          method: "GET",
+          redirect: "manual",
+          // A cached copy would hide that the server is down.
+          cache: "no-store",
+          headers: { "user-agent": USER_AGENT, accept: "*/*" },
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        // We only need status and headers. Release the body right away.
+        await res.body?.cancel();
+      } finally {
+        latencyMs += Date.now() - sent;
+      }
+      const cfRay = res.headers.get("cf-ray");
+      colo = coloFromRay(cfRay);
 
       const location = res.headers.get("location");
       if (res.status >= 300 && res.status < 400 && location) {
@@ -271,24 +301,24 @@ export async function httpCheck(
         const value = res.headers.get(name);
         if (value) headers[name] = value.slice(0, 200);
       }
-      const cfRay = res.headers.get("cf-ray");
       return {
         url: rawUrl,
         finalUrl: current,
         ok: res.status >= 200 && res.status < 400,
         status: res.status,
-        latencyMs: Date.now() - started,
+        latencyMs,
         redirects,
         headers,
         cfRay,
-        colo: coloFromRay(cfRay),
+        colo,
         reachable: true,
         throttled: isThrottled(res.status, headers),
         retryAfterSeconds: parseRetryAfter(headers["retry-after"]),
         checkedAt: started
       };
     }
-    return fail(`Too many redirects (more than ${maxRedirects}).`);
+    // The server answered every time, so report its status. It isn't down.
+    return fail(`Too many redirects (more than ${maxRedirects}).`, redirects.at(-1)?.status ?? null);
   } catch (err) {
     // Our own limit says nothing about the site, so it must not look like a failed check.
     if (err instanceof ProbeLimitError) throw err;

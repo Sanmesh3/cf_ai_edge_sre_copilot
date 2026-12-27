@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SreAgent } from "../src/server/agent";
 import type { HttpCheckResult } from "../src/server/diagnostics";
 import { ProbeLimitError } from "../src/server/ratelimit";
-import { chatSystemPrompt, REPORT_SYSTEM_PROMPT, reportUserPrompt } from "../src/server/prompts";
-import { createTools, untrusted } from "../src/server/tools";
+import { chatSystemPrompt, REPORT_SYSTEM_PROMPT, reportUserPrompt, untrusted } from "../src/server/prompts";
+import { createTools } from "../src/server/tools";
 import { checkResult } from "./helpers";
 
 type Probe = (url: string) => Promise<HttpCheckResult & { reused?: boolean }>;

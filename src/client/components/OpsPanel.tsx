@@ -2,6 +2,7 @@ import { Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { CheckRow } from "../../server/stats";
 import type { AgentState, Incident, IncidentReport, Monitor, Severity } from "../../shared/types";
+import { isOverdue } from "../../shared/monitor";
 import { LIMITS } from "../../shared/types";
 import { ago, cx, hostOf, useNow } from "../lib";
 import { Markdown } from "./Markdown";
@@ -19,7 +20,9 @@ export interface OpsActions {
 }
 
 /** A monitor's state in a word. "degraded" covers two cases that need different fixes. */
-export function monitorStatus(m: Monitor): { word: string; tone: Tone } {
+export function monitorStatus(m: Monitor, now: number): { word: string; tone: Tone } {
+  // An old "Up" isn't a current one.
+  if (isOverdue(m, now)) return { word: "Not checked recently", tone: "neutral" };
   switch (m.lastStatus) {
     case "up":
       return { word: "Up", tone: "ok" };
@@ -75,7 +78,7 @@ export function OpsPanel({
         <PanelHeader title="Watched endpoints" count={`${monitors.length} of ${LIMITS.maxMonitors}`} />
         <AddMonitor disabled={monitors.length >= LIMITS.maxMonitors} onAdd={(u, i) => run(actions.addMonitor(u, i))} />
         {monitors.length === 0 ? (
-          <Empty>Add a URL to check it on a schedule. Two failures in a row open an incident.</Empty>
+          <Empty>Add a URL to check it on a schedule. Two failures in a row open an incident. Alerts show in this page, so keep it open.</Empty>
         ) : (
           <ul className="mt-2 divide-y divide-line">
             {monitors.map((m) => (
@@ -189,7 +192,8 @@ function MonitorRow({
     // Refetch whenever a new check lands.
   }, [m.url, m.lastCheckedAt]);
 
-  const { word, tone } = monitorStatus(m);
+  const { word, tone } = monitorStatus(m, now);
+  const overdue = isOverdue(m, now);
   const waiting = m.lastStatus === "limited" && m.backoffUntil && m.backoffUntil > now;
 
   return (
@@ -206,12 +210,17 @@ function MonitorRow({
         <Dot tone={tone} />
         <span className={cx("truncate", tone === "bad" && "text-bad")}>
           {word}
-          {m.lastHttpStatus !== null && m.lastStatus !== "up" ? `, HTTP ${m.lastHttpStatus}` : ""}
+          {!overdue && m.lastHttpStatus !== null && m.lastStatus !== "up" ? `, HTTP ${m.lastHttpStatus}` : ""}
         </span>
         <span className="ml-auto shrink-0 text-ink-3">{ago(m.lastCheckedAt, now)}</span>
         {m.lastColo && <Colo code={m.lastColo} />}
       </div>
       {m.lastError && <p className="mt-1 text-[13px] leading-5 break-words text-ink-2">{m.lastError}</p>}
+      {overdue && (
+        <p className="mt-1 text-[13px] leading-5 text-ink-2">
+          Many visitors are checking this host, so this app is holding off. It tries again every minute
+        </p>
+      )}
       {waiting && (
         <p className="mt-1 text-[13px] leading-5 text-ink-2">
           Checking less often. Next in {Math.max(1, Math.round((m.backoffUntil! - now) / 60_000))} min
@@ -251,7 +260,8 @@ function IncidentRow({
   onOpen: () => void;
   onResolve: () => void;
 }) {
-  const hasReport = i.status === "analyzed" || (i.status === "resolved" && i.severity);
+  const hasReport = i.status === "analyzed" || (i.status === "resolved" && i.headline);
+  const stuck = i.status === "investigating" && now - i.openedAt > LIMITS.investigationStaleMinutes * 60_000;
   return (
     <li className="py-4 first:pt-1">
       <div className="flex items-baseline justify-between gap-4">
@@ -282,14 +292,15 @@ function IncidentRow({
         <span className={cx(i.status === "failed" && "text-bad")}>{INCIDENT_STATUS[i.status]}</span>
         {i.source === "monitor" ? ", opened by a monitor " : ", opened "}
         {ago(i.openedAt, now)}
+        {i.downMinutes ? `, down for ${i.downMinutes} min` : ""}
         <span className="float-right font-mono text-xs leading-5">{i.id}</span>
       </p>
-      {(hasReport || i.status === "analyzed") && (
+      {(hasReport || stuck) && (
         <div className="mt-2 flex gap-1">
           {hasReport && <Button onClick={onOpen}>View report</Button>}
-          {i.status === "analyzed" && (
+          {(i.status === "analyzed" || stuck) && (
             <Button quiet onClick={onResolve}>
-              Resolve
+              {stuck ? "Close" : "Resolve"}
             </Button>
           )}
         </div>
@@ -333,7 +344,7 @@ function ReportDialog({
         <div className="flex items-start gap-4">
           <div className="min-w-0 flex-1">
             <p className="flex flex-wrap gap-x-3 font-mono text-[13px] leading-5 text-ink-3">
-              {report && <span className={SEV_TEXT[report.severity]}>{report.severity.toUpperCase()}</span>}
+              {report?.severity && <span className={SEV_TEXT[report.severity]}>{report.severity.toUpperCase()}</span>}
               <span>{incident.id}</span>
               <span className="break-all">{hostOf(incident.url)}</span>
             </p>
@@ -373,10 +384,10 @@ function HowItWorks() {
         <dt className="text-ink">Chat</dt>
         <dd>Llama 3.3 70B on Workers AI picks the checks and explains the results. Whisper transcribes voice.</dd>
         <dt className="text-ink">Memory</dt>
-        <dd>Your session is a Durable Object. Chat, monitors, incidents and check history stay in it.</dd>
+        <dd>Your session is a Durable Object. Chat, monitors, incidents and check history stay in it until a week after your last visit.</dd>
         <dt className="text-ink">Monitors</dt>
         <dd>
-          A scheduler runs every minute. Two failures in a row open an incident. A 4xx or a rate limit means the site is
+          A scheduler runs every minute, for up to 24 hours. Two failures in a row open an incident. A 4xx or a rate limit means the site is
           up, so it doesn't count as a failure.
         </dd>
         <dt className="text-ink">Reports</dt>

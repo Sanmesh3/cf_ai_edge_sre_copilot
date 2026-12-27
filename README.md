@@ -4,7 +4,7 @@
 
 # Edge SRE Copilot
 
-<b>An AI site reliability engineer that runs entirely on Cloudflare.</b><br />
+<b>An AI assistant for first-pass outage triage, running entirely on Cloudflare.</b><br />
 Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare's network, watches your endpoints, and investigates outages with a durable Workflow that writes the incident report.
 
 <a href="https://cf-ai-edge-sre-copilot.bhosale-sanmesh.workers.dev"><img src="https://img.shields.io/badge/Live_demo-Open_the_app-F38020?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Live demo: open the app" /></a>
@@ -14,9 +14,9 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-144_passing-2EA44F?logo=vitest&logoColor=white" alt="144 tests passing" />
+<img src="https://img.shields.io/badge/tests-196_passing-2EA44F?logo=vitest&logoColor=white" alt="196 tests passing" />
 
-[What it does](#what-it-does) · [How it works](#how-it-works) · [Run it locally](#run-it-locally) · [Design notes](#design-notes)
+[What it does](#what-it-does) · [How it works](#how-it-works) · [Rate limiting](#rate-limiting) · [Run it locally](#run-it-locally) · [Design notes](#design-notes)
 
 <br />
 
@@ -26,7 +26,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 
 <br />
 
-I built this for the optional assignment in Cloudflare's Systems Reliability Engineer (Edge) application. I picked an SRE tool over a general chatbot because that's the job: find out quickly whether a problem is DNS, the network, the origin, or nothing at all, and write it down.
+I built this for the optional assignment in Cloudflare's Systems Reliability Engineer (Edge) application. I picked an SRE tool over a general chatbot because that's the job: find out quickly whether a problem is DNS, the network, the origin, or nothing at all, and write it down. It sees what an outside client sees: DNS, HTTP and TLS. It has no access to logs, metrics or deploy history.
 
 ## What it does
 
@@ -34,13 +34,13 @@ I built this for the optional assignment in Cloudflare's Systems Reliability Eng
 <tr>
 <td valign="top">
 
-**Checks any public host when you ask.** DNS goes through 1.1.1.1, the HTTP check runs from the Cloudflare data center the Worker is in, and the edge trace shows whether the host sits behind Cloudflare.
+**Checks any public host when you ask.** DNS goes through 1.1.1.1, the HTTP check runs from one Cloudflare data center (a "colo"), and the edge trace, a small text page every Cloudflare site serves, shows whether the host sits behind Cloudflare.
 
-**Watches up to 5 endpoints on a schedule.** After 2 failed checks in a row it sends an alert and opens an investigation on its own. When the endpoint recovers, it closes the incident and tells you how long it was down.
+**Watches up to 5 endpoints for 24 hours.** After 2 failed checks in a row it opens an investigation on its own. When the endpoint recovers, it closes the incident and records how long it was down. Checks go on with the tab closed, but alerts only show in an open one: there is no email or paging.
 
-**Investigates outages as a Cloudflare Workflow.** DNS, three spaced HTTP probes, the edge trace and a 24-hour baseline feed a rule-based triage, and Llama 3.3 writes the report from that evidence.
+**Investigates outages as a Cloudflare Workflow.** DNS, three spaced HTTP probes, the edge trace and this session's own checks from the last 24 hours, if any, feed a rule-based triage, and Llama 3.3 writes the report from that evidence.
 
-**Keeps each session's memory.** Chat history, monitors, incidents and reports live in a Durable Object with SQLite, so a page reload loses nothing.
+**Keeps each session's memory.** Chat history, monitors, incidents and reports live in a Durable Object with SQLite, so they survive a page reload. A session is deleted a week after its last visit.
 
 **Takes voice input and works on a phone.** The mic records a short clip in the browser and Whisper on Workers AI turns it into text, so voice works the same in Chrome, Safari and Firefox, on a laptop or a phone.
 
@@ -72,7 +72,7 @@ Open the [live demo](https://cf-ai-edge-sre-copilot.bhosale-sanmesh.workers.dev)
 | Compare the A and AAAA records for github.com and tell me if it's behind Cloudflare. | Two DNS lookups plus an edge trace (github.com is not on Cloudflare) |
 | Watch https://example.com every 2 minutes. | A new monitor in the side panel, with a latency sparkline that fills in over time |
 | Investigate shop.example.invalid: customers say the site is down. | A Workflow that finds NXDOMAIN and writes a SEV1 report (`.invalid` is a reserved TLD, so it never resolves) |
-| What's the uptime and p95 latency for example.com over the last hour? | Stats from the check history in SQLite |
+| What's the uptime and p95 latency for example.com over the last hour? | Stats from the check history in SQLite. Ask to watch it first, or there is nothing to report. |
 
 The side panel works without the LLM too: you can add a monitor, run a check, start an investigation and read reports with buttons. Each browser gets its own session, and "New session" in the header starts over with an empty agent.
 
@@ -104,7 +104,7 @@ flowchart TB
 
 ### The chat agent
 
-`SreAgent` extends `AIChatAgent`. On each message it builds a system prompt that includes the current monitors and recent incidents, sends the last 16 messages to Llama 3.3, and lets the model call these tools:
+`SreAgent` extends `AIChatAgent`. On each message it builds a system prompt that includes the current monitors and recent incidents, sends the last 16 messages (fewer if they are long) to Llama 3.3, and lets the model call these tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -120,15 +120,28 @@ flowchart TB
 
 A single `scheduleEvery(60, "runMonitorChecks")` drives all monitors. Each monitor has its own interval (1 to 60 minutes), and the callback checks only the ones that are due. Every result goes into the `checks` table. After 2 consecutive failures the agent sends a critical alert to the UI and starts an investigation automatically. When the endpoint comes back, the open incident is marked resolved, and the alert says how long it was down.
 
-The monitor remembers when the failures began, so the reported downtime starts at the first failed check. An incident opened during the outage counts as covering it; an older one that nobody closed doesn't. If two investigations are already running, the new one waits and starts when a slot is free.
+Monitors expire after 24 hours, and adding one again renews it. Alerts are messages to the open page and aren't stored. The incident and its report are.
 
-"Down" means no response or a 5xx. A 4xx shows as `degraded` with one warning, because the server is up and rejected the request, and it doesn't count against uptime.
+| Status | Meaning |
+| --- | --- |
+| Down | No response, or a 5xx. The only status that counts as a failure. |
+| Rejecting requests | A 4xx, or redirects the check can't follow. The server is up and refused this request, so it warns once and uptime isn't affected. |
+| Slow | A good answer that took 2 seconds or more. |
+| Up, rate limited | HTTP 429 or a bot challenge. The next check waits twice the interval, doubling each time, and at least as long as `Retry-After`, up to an hour at most. |
+| Not checked recently | This app's own limits held the checks back, so the last status may be out of date. |
 
-A host that answers with HTTP 429 or a bot challenge gets the status `limited`, not `down`. It doesn't count toward the 2 failures, and the monitor backs off: the next check waits twice the interval, doubling for each limited check in a row, never sooner than the server's `Retry-After` and never longer than an hour.
+Some rules keep one problem from being counted wrongly:
+
+- Two failures less than 30 seconds apart are one blip, and a check that is already running is shared, so clicking "Check now" twice can't open an incident.
+- A 429 breaks a run of failures, because the server answered. During an outage it ends the downtime, and the incident closes at the next normal answer.
+- An endpoint that keeps failing and recovering is investigated at most once every 30 minutes. If it stays down past that, a new investigation starts.
+- An incident opened during an outage covers it, and an older one that nobody closed doesn't. If both investigation slots are taken, the new one waits for a free slot.
 
 ### Investigations
 
-Each step of `IncidentWorkflow` is a `step.do`, so its result is stored and the workflow resumes from the last finished step if the Worker restarts. Progress from each step shows up live in the Incidents panel. HTTP probes are skipped when DNS returns NXDOMAIN or SERVFAIL.
+Each step of `IncidentWorkflow` is a `step.do`, so its result is stored and the workflow resumes from the last finished step if the Worker restarts. Progress from each step shows up live in the Incidents panel. DNS is asked up to 3 times if the resolver fails, and HTTP probes are skipped if the name doesn't resolve.
+
+If a workflow dies without reporting back, the agent notices: it asks Workflows about any investigation older than 5 minutes, marks the dead ones failed, and frees their slot. A failed automatic investigation is tried once more.
 
 ```mermaid
 sequenceDiagram
@@ -151,13 +164,55 @@ sequenceDiagram
     A-->>You: Alert + report
 ```
 
-Triage (`src/server/analysis.ts`) sorts each case into DNS failure, unreachable host, Cloudflare 52x origin error (each code explained), other 5xx, 4xx, rate-limited, flapping, latency regression against the baseline, inconclusive (no probes ran), or healthy. If the LLM call fails, a rule-based report is saved instead, so an investigation never ends empty.
+Triage (`src/server/analysis.ts`) judges all the probes together and suggests a severity. It knows symptoms, not business impact, so treat the severity as a starting point.
+
+| Severity | When | Categories |
+| --- | --- | --- |
+| SEV1 | Every probe failed, or the name doesn't resolve | DNS, unreachable, TLS, origin error behind Cloudflare, other 5xx |
+| SEV2 | Some probes failed and others got an answer | Flapping |
+| SEV3 | Up, but something is off | 4xx, or slow: a median over 2 seconds, or over 3 times this session's usual latency |
+| None | Not an incident | Healthy, rate-limited, inconclusive (this app's own limit stopped the probes) |
+
+If the LLM call fails or takes over a minute, a report written by the rules is saved instead.
 
 <p align="center">
 <img src="docs/report.png" width="90%" alt="An incident report written by Llama 3.3 for a domain that returns NXDOMAIN" />
 <br />
 <sub>A report from the live app for a domain that doesn't resolve</sub>
 </p>
+
+## Rate limiting
+
+Rate limits come up in both directions.
+
+**When a site rate-limits the app.** Large sites often answer requests from cloud IP ranges with HTTP 429, and Cloudflare Workers share those ranges. An early version treated anything outside 2xx and 3xx as "down", so the live app told me google.com was down when Google had answered in milliseconds. A 429, or a 403/503 with `cf-mitigated: challenge`, now means the server is reachable and refused an automated request:
+
+- The HTTP check marks the result `throttled` and reads `Retry-After`.
+- The chat tool leads with a verdict such as "UP. The server answered but refused this automated probe (HTTP 429 Too Many Requests). That is rate limiting, not an outage." The system prompt also tells the model never to call a 429 down.
+- Monitors back off, as described above.
+- Triage reports `rate-limited`, with no severity, when every probe was refused. When only some were, they count as answers, so the site isn't called unreachable. Investigations stop probing after the first 429, since more probes only add load.
+- Uptime and latency stats leave rate-limited checks out, because they measured nothing.
+
+The probe still identifies itself honestly in its User-Agent. Pretending to be a browser to get past a site's bot rules would be the wrong fix.
+
+**When the app limits its visitors.** Each limit is counted by a small Durable Object, `RateLimiter`, with one instance per rule and key. It keeps a sliding-window log of recent hits, so the count is exact and global, and an alarm clears its storage once the window is empty.
+
+| Rule | Counted per | Limit | Protects |
+| --- | --- | --- | --- |
+| `host` | target hostname | 30 requests a minute from all sessions together, redirect hops and edge traces included. 10 of them are kept for scheduled checks. | Other people's sites |
+| `site` | registrable domain, so subdomains share it | 60 a minute, 20 of them kept for scheduled checks | Sites with wildcard DNS |
+| `probe` | visitor | 30 checks a minute, on any host | Everyone else's share |
+| `ai` | visitor | 30 model calls a minute. Each step of a chat reply counts, and so does each voice clip. | Workers AI quota |
+| `aiDaily` | whole app | 1,500 model calls a day, reports included. After that, reports come from the rules. | The bill |
+| `investigation` | visitor | 5 a minute, started by hand or in chat | Workflow runs |
+| `autoInvestigation` | visitor who added the monitor | 20 a day | Workflow runs with nobody watching |
+| `monitor` | visitor | 30 new monitors a day | Scheduled traffic |
+
+A visitor is an IPv4 address or an IPv6 /64, from `CF-Connecting-IP`, so the limits follow someone across sessions. A chat check reuses a result for the same URL from the last 15 seconds, since the model sometimes asks twice. A visitor over a limit is told which one and when to try again.
+
+When this app's own limit stops a scheduled check, the check is skipped and tried again a minute later. It never counts as a failure, and the panel shows "Not checked recently" if that goes on. If the limiter itself fails, the request goes through, so a limiter problem can't take the app down.
+
+I first used the [Workers Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) binding. Its counts are approximate and kept separately in each Cloudflare location. In production it let more than 100 requests in a few minutes through a limit of 15 a minute, all from one IP, where at most 15 in any minute should pass. A limit like "30 probes per host across all sessions" is meant to be global anyway, which is the case Cloudflare's docs point to Durable Objects for. The cost is one Durable Object call per limited request.
 
 ## Run it locally
 
@@ -173,55 +228,46 @@ npm run dev          # http://localhost:5173
 
 Durable Objects, SQLite, the scheduler and Workflows all run locally under `npm run dev`. Only the model calls go to Cloudflare.
 
-To try it without a Cloudflare login, run `OFFLINE=1 npm run dev`. Chat replies will fail with a clear error, but monitors, investigations and reports work (reports fall back to the rule-based version).
+To try it without `wrangler login`, run `OFFLINE=1 npm run dev`. It still needs the internet, because the checks go out from your machine. Chat replies will fail with a clear error, but monitors, investigations and reports work (reports fall back to the rule-based version).
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 144 unit tests: target validation, the agent's monitor and incident wiring, the investigation Workflow, probes with a stubbed `fetch`, monitor state and backoff, the latency chart, the rate limiter, the transcribe endpoint, tool output, voice stop rules, triage and stats |
+| `npm test` | 196 unit tests |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 
-The tests run in Node and need no Cloudflare account. Logic is kept out of the Durable Objects and the Worker entry so it can be tested directly: monitor state changes and backoff in `monitoring.ts`, the transcribe endpoint in `transcribe.ts`, and the voice stop rules in `client/components/voice.ts`. The `RateLimiter` tests run the real class over in-memory storage, with `cloudflare:workers` aliased to a small stub in `vitest.config.ts`. The `SreAgent` tests run the real class over a small stand-in for the Agents SDK base class. The `IncidentWorkflow` tests do the same with steps that run immediately. Durable step storage, scheduling and the model's answers only exist on Cloudflare, so those were checked against the deployed app. GitHub Actions runs the typecheck, tests and build on every push.
+The tests run in Node and need no Cloudflare account:
 
-### Rate limiting
+- The real `RateLimiter` runs over in-memory storage, with `cloudflare:workers` aliased to a small stub.
+- The real `SreAgent` runs over a small stand-in for the Agents SDK base class, with a real in-memory SQLite database.
+- The real `IncidentWorkflow` runs with steps that execute immediately, a stubbed network and a stubbed model.
 
-Rate limits come up in both directions.
-
-**When a site rate-limits the app.** Large sites often answer requests from cloud IP ranges with HTTP 429, and Cloudflare Workers share those ranges. An early version treated anything outside 2xx and 3xx as "down", so the live app told me google.com was down when Google had answered in milliseconds. A 429, or a 403/503 with `cf-mitigated: challenge`, now means the server is reachable and refused an automated request:
-
-- The HTTP check marks the result `throttled` and reads `Retry-After`.
-- The chat tool leads with a verdict such as "UP. The server answered but refused this automated probe (HTTP 429 Too Many Requests). That is rate limiting, not an outage." The system prompt also tells the model never to call a 429 down.
-- Monitors show `limited` and back off, as described above.
-- Triage reports `rate-limited` (SEV3) when every probe was refused, and ignores refused probes when judging the rest. Investigations stop probing after the first 429, since more probes only add load.
-- Uptime and latency stats leave rate-limited checks out, because they measured nothing.
-
-The probe still identifies itself honestly in its User-Agent. Pretending to be a browser to get past a site's bot rules would be the wrong fix.
-
-**When the app limits its visitors.** Each limit is counted by a small Durable Object, `RateLimiter`, with one instance per rule and key. It keeps a sliding-window log of recent hits, so the count is exact and global, and an alarm clears its storage once the window is empty.
-
-| Rule | Key | Limit | Protects |
-| --- | --- | --- | --- |
-| `host` | target hostname | 30 requests a minute, across all sessions, counting redirect hops and edge traces | Other people's sites. The demo can't be used to hammer one. |
-| `ai` | client IP | 15 a minute | Workers AI quota. Counts chat messages and voice transcriptions. |
-| `investigation` | client IP | 5 a minute | Workflow runs. |
-
-The client IP comes from `CF-Connecting-IP`. The agent stores it on each WebSocket connection in `onConnect` and reads it back with `getCurrentAgent()`, so the limit follows the visitor across sessions. Scheduled monitor checks and Workflow steps have no visitor, so only the per-host limit applies to them. A chat check reuses a result for the same URL from the last 15 seconds, since the model sometimes asks twice. A visitor over the chat limit gets a plain reply that says when to try again, streamed without calling the model at all. If the limiter itself fails, the request goes through, so a limiter problem can't take the app down.
-
-I first used the [Workers Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) binding. Its counts are approximate and kept separately in each Cloudflare location. In production it let more than 100 requests in a few minutes through a limit of 15 a minute, all from one IP. A limit like "30 probes per host across all sessions" is meant to be global anyway, which is the case Cloudflare's docs point to Durable Objects for. The cost is one Durable Object call per limited request.
+Durable step storage, scheduling and the model's answers only exist on Cloudflare, so those are checked against the deployed app. GitHub Actions runs the typecheck, tests and build on every push to `main` and every pull request.
 
 ## Design notes
 
-- Triage runs before the LLM. Rules decide the severity and category, and the model explains them. That keeps the report tied to measured values and gives a useful fallback.
-- Llama 3.3 on Workers AI has a 24k-token context window. Tool results are trimmed to the fields that matter, only the last 16 messages go to the model, and older tool calls are pruned.
-- Outbound requests are restricted: targets must be public hostnames over http or https on ports 80, 443, 8080 or 8443. IP literals, `localhost`, `.local`, `.internal` and similar names are refused, and so are URLs with credentials. Every redirect is re-checked against the same rules. Response bodies are never read, except for the small `/cdn-cgi/trace` text.
-- Text from a checked site (TXT records, headers, redirect URLs) reaches the model, so a site could try to plant instructions there. Tool results strip control characters and cut long values, both prompts say to treat that text as data, and the UI never loads images from a reply. This lowers the risk but can't remove it. The tools can only check public hosts and manage this session's monitors.
-- When the edge trace is refused or fails, the answer is "unknown", not "not proxied by Cloudflare".
-- Clients can't write agent state. The Agents SDK allows it by default, which would skip the URL checks and the limits below, so `SreAgent` rejects it in `validateStateChange`. All changes go through its callable methods.
-- Limits per session: 5 monitors, 1 to 60 minute intervals, monitors expire after 24 hours (adding one again renews it), at most 2 investigations at once, 20 incidents kept, and 7 days of check history. The rate limits above apply on top of these.
-- Voice moved from the Web Speech API to Whisper. Web Speech sends audio to the browser vendor's speech service: it worked on my phone but failed on a desktop Chrome, and Firefox doesn't have it. Recording with `MediaRecorder` and transcribing on Workers AI works in every current browser, keeps the audio on Cloudflare, and shows a clear message when the microphone is blocked. Clips are capped at 30 seconds in the browser and 2 MB on the server, and `/api/transcribe` accepts posts only from the app's own page.
-- Sessions are a random ID stored in `localStorage` that names the Durable Object. There's no login, so anyone who has the ID could connect to that session. That's fine for a demo. A real deployment would put Cloudflare Access or proper auth in front.
-- All measurements come from the colo the Worker runs in, not from a global probe network. The colo is reported with every check so you know where a measurement came from.
-- A Worker's `fetch()` response carries Cloudflare's own `server: cloudflare`, `cf-ray` and `cf-cache-status` headers even when the target isn't on Cloudflare. I found this when the live app called github.com and google.com "served by Cloudflare". So the HTTP check only reports where the probe ran, and `edge_trace` alone decides whether a host is proxied. Reports include cache status only for proxied hosts.
+**Triage**
+
+- **Rules run before the LLM.** They decide the category and suggested severity, and the model explains them. That keeps the report tied to measured values and gives a useful fallback.
+- **One vantage point.** All measurements come from the colo the agent or workflow runs in, not from a global probe network, so "down" means down from there. Each check that gets a response reports its colo. One that gets none can't.
+- **Cloudflare writes some of the headers and errors itself.** A Worker's `fetch()` response carries `server: cloudflare` and `cf-ray` even when the target isn't on Cloudflare. I found this when the live app called github.com and google.com "served by Cloudflare", so `edge_trace` alone decides whether a host is proxied, and a failed trace means "unknown", not "no". The same goes for HTTP 520 to 530: an expired certificate on any site shows up as a 526, so the report only talks about an origin behind Cloudflare when the trace says there is one.
+- **Latency covers the site's own requests**, not the rate limiter calls between them. Checks also skip caches, since a cached copy would hide an outage.
+
+**Safety**
+
+- **Targets are restricted** to public hostnames over http or https on ports 80, 443, 8080 or 8443. IP addresses (shorthand such as `127.1` included), `localhost`, `.local`, `.internal` and similar names are refused, and so are URLs with credentials. Every redirect is re-checked against the same rules. Response bodies are never read, except for the small `/cdn-cgi/trace` text.
+- **A checked site can try to talk to the model** through TXT records, headers, redirect URLs or its trace page. That text is stripped of control characters and cut short before it reaches the chat or the report, both prompts say to treat it as data, and the UI never loads images from a reply. This lowers the risk but can't remove it. The tools can only check public hosts and manage this session's monitors.
+- **Clients can't write agent state.** The Agents SDK allows it by default, which would skip the URL checks and limits, so `SreAgent` rejects it in `validateStateChange`.
+- **There is no login.** A session is a random ID in `localStorage` that names the Durable Object, so anyone who has the ID could connect to it. That's fine for a demo. A real deployment would put Cloudflare Access or proper auth in front.
+
+**Limits**
+
+- **Per session:** 5 monitors, 2 investigations at once, 20 incidents, 80 chat messages and 7 days of check history. The rate limits apply on top.
+- **Model context:** Llama 3.3 on Workers AI has a 24k-token window. Tool results are trimmed to the fields that matter, older tool calls are pruned, and a message over 8,000 characters is refused in the browser and cut on the server.
+
+**Voice**
+
+- **Whisper instead of the Web Speech API.** Web Speech sends audio to the browser vendor's speech service: it worked on my phone but failed on a desktop Chrome, and Firefox doesn't have it. Clips are capped at 30 seconds in the browser and 750 KB on the server. `/api/transcribe` refuses other sites' pages and requests with no `Origin`. A script can fake that header, so the rate limits are what caps the cost.
 
 <details>
 <summary><b>Project layout</b></summary>
@@ -230,6 +276,7 @@ I first used the [Workers Rate Limiting](https://developers.cloudflare.com/worke
 src/
   server/
     index.ts        Worker entry: /healthz, /api/transcribe, routeAgentRequest
+    context.ts      fits the chat history into the model's context window
     transcribe.ts   /api/transcribe: voice clips to Whisper, with origin, size and rate checks
     agent.ts        SreAgent: chat, state, SQLite, scheduler, workflow callbacks
     workflow.ts     IncidentWorkflow
@@ -242,7 +289,7 @@ src/
     stats.ts        uptime and percentile summaries
     validate.ts     target validation
   client/           React UI (chat, voice, ops panel, report viewer)
-  shared/types.ts   types shared by the Worker and the UI
+  shared/           types and limits shared by the Worker and the UI
 test/               Vitest unit tests (Node, no Cloudflare account needed)
 docs/               screenshots used in this README
 wrangler.jsonc      bindings: AI, Durable Objects, Workflow, assets

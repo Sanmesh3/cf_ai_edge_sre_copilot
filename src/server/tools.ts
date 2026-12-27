@@ -7,17 +7,9 @@ import { LIMITS } from "../shared/types";
 import type { SreAgent } from "./agent";
 import { DNS_RECORD_TYPES, dnsLookup, type DnsRecordType } from "./diagnostics";
 import { verdict } from "./monitoring";
-import { ProbeLimitError } from "./ratelimit";
-import { hostnameFrom, normalizeTarget } from "./validate";
-
-/**
- * Text from the checked site (TXT records, headers) goes to the model, so keep
- * it short and on one line. Prompts tell the model to treat it as data only.
- */
-export function untrusted(text: string, max = 300): string {
-  const line = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim();
-  return line.length > max ? `${line.slice(0, max)}… (truncated)` : line;
-}
+import { untrusted } from "./prompts";
+import { LimitError } from "./ratelimit";
+import { hostnameFrom, userTarget } from "./validate";
 
 export function createTools(agent: SreAgent) {
   return {
@@ -46,7 +38,7 @@ export function createTools(agent: SreAgent) {
           type: result.recordType,
           rcode: result.rcode,
           dnssecValidated: result.dnssecValidated,
-          answers: result.answers.slice(0, 15).map((a) => ({ ...a, data: untrusted(a.data) })),
+          answers: result.answers.slice(0, 15).map((a) => ({ ...a, name: untrusted(a.name), data: untrusted(a.data) })),
           resolverLatencyMs: result.latencyMs,
           ...(result.error ? { error: result.error } : {})
         };
@@ -60,13 +52,13 @@ export function createTools(agent: SreAgent) {
         url: z.string().describe("URL or hostname, e.g. https://example.com/health")
       }),
       execute: async ({ url }) => {
-        const target = normalizeTarget(url);
+        const target = userTarget(url);
         if (!target.ok) return { error: target.reason };
         let result;
         try {
           result = await agent.probe(target.url.toString(), { reuseRecent: true });
         } catch (err) {
-          if (err instanceof ProbeLimitError) return { error: err.message };
+          if (err instanceof LimitError) return { error: err.message };
           throw err;
         }
         if (!result.reused) agent.recordCheck(target.url.toString(), result, "chat");
@@ -75,16 +67,16 @@ export function createTools(agent: SreAgent) {
         return {
           verdict: verdict(result),
           url: result.url,
-          finalUrl: result.finalUrl,
+          finalUrl: untrusted(result.finalUrl),
           ok: result.ok,
           status: result.status,
           latencyMs: result.latencyMs,
-          redirects: result.redirects,
+          redirects: result.redirects.map((r) => ({ ...r, url: untrusted(r.url) })),
           ...(result.colo ? { probedFrom: result.colo } : {}),
           ...(result.throttled ? { rateLimited: true } : {}),
           ...(result.retryAfterSeconds !== null ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
           headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, untrusted(v)])),
-          ...(result.error ? { error: result.error } : {})
+          ...(result.error ? { error: untrusted(result.error) } : {})
         };
       }
     }),
@@ -100,16 +92,17 @@ export function createTools(agent: SreAgent) {
         if (!host.ok) return { error: host.reason };
         try {
           const trace = await agent.trace(host.hostname);
-          return { ...trace, proxied: trace.proxied ?? "unknown" };
+          const fields = Object.entries(trace).map(([k, v]) => [k, typeof v === "string" ? untrusted(v, 100) : v]);
+          return { ...Object.fromEntries(fields), proxied: trace.proxied ?? "unknown" };
         } catch (err) {
-          if (err instanceof ProbeLimitError) return { error: err.message };
+          if (err instanceof LimitError) return { error: err.message };
           throw err;
         }
       }
     }),
 
     watch_endpoint: tool({
-      description: `Start monitoring a URL with recurring HTTP checks. The user gets an alert after ${LIMITS.failuresBeforeIncident} consecutive failures, and an investigation starts automatically. Monitors expire after ${LIMITS.monitorTtlHours} hours. Max ${LIMITS.maxMonitors} monitors.`,
+      description: `Start monitoring a URL with recurring HTTP checks. The user gets an alert in the open page after ${LIMITS.failuresBeforeIncident} consecutive failures, and an investigation starts automatically. Monitors expire after ${LIMITS.monitorTtlHours} hours. Max ${LIMITS.maxMonitors} monitors.`,
       inputSchema: z.object({
         url: z.string().describe("URL to monitor"),
         // coerce: the model sometimes sends numbers as strings ("2").
@@ -155,7 +148,7 @@ export function createTools(agent: SreAgent) {
           .describe("Lookback window in hours, 1 to 168. Defaults to 24.")
       }),
       execute: async ({ url, hours }) => {
-        const target = normalizeTarget(url);
+        const target = userTarget(url);
         if (!target.ok) return { error: target.reason };
         const window = Math.min(168, Math.max(1, Math.round(hours ?? 24)));
         const summary = agent.getCheckSummary(target.url.toString(), window);

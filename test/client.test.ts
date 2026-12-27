@@ -52,9 +52,16 @@ describe("strip chart", () => {
 
 describe("monitorStatus", () => {
   it("tells a slow site from one that rejects requests", () => {
-    const word = (status: number) => monitorStatus(monitorFixture({ lastStatus: "degraded", lastHttpStatus: status })).word;
+    const word = (status: number) => monitorStatus(monitorFixture({ lastStatus: "degraded", lastHttpStatus: status }), 0).word;
     expect(word(200)).toBe("Slow");
     expect(word(404)).toBe("Rejecting requests");
+  });
+  it("doesn't show an old status as current once checks stop arriving", () => {
+    const m = monitorFixture({ lastStatus: "up", lastCheckedAt: 0, intervalMinutes: 5 });
+    expect(monitorStatus(m, 6 * 60_000).word).toBe("Up");
+    expect(monitorStatus(m, 9 * 60_000).word).toBe("Not checked recently");
+    // Waiting out a backoff is on purpose.
+    expect(monitorStatus({ ...m, lastStatus: "limited", backoffUntil: 30 * 60_000 }, 20 * 60_000).word).toContain("rate limited");
   });
 });
 

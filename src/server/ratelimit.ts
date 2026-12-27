@@ -3,9 +3,17 @@
 //   host           key: target hostname. Caps how often the whole app, across
 //                  every session, probes one site, so the demo can't be used
 //                  to hammer someone else's server.
-//   ai             key: client IP. Chat messages and voice transcriptions,
-//                  which each cost a Workers AI call.
-//   investigation  key: client IP. Investigation Workflows started.
+//   site           key: registrable domain. The same, across all of a site's
+//                  subdomains, so a wildcard name can't multiply the limit.
+//   probe          key: visitor. Checks one visitor asks for, on any host.
+//   ai             key: visitor. Every Workers AI call: each step of a chat
+//                  reply, and each voice transcription.
+//   aiDaily        one key. Every Workers AI call by anyone, reports included.
+//   investigation  key: visitor. Investigations started by hand or in chat.
+//   monitor        key: visitor. New monitors.
+//   autoInvestigation  key: the visitor who added the monitor.
+//
+// A visitor is an IPv4 address or an IPv6 /64, which is what one person has.
 //
 // Each (rule, key) pair gets its own RateLimiter instance, which keeps a
 // sliding-window log of recent hits. Because a Durable Object is a single
@@ -18,16 +26,37 @@
 // Cloudflare's docs suggest Durable Objects for.
 
 import { DurableObject } from "cloudflare:workers";
+import { getDomain } from "tldts";
 import { LIMITS } from "../shared/types";
 import { slidingWindow, type LimitResult } from "./monitoring";
 
 export type { LimitResult };
 
+const DAY = 86_400;
+
+interface Rule {
+  limit: number;
+  periodSeconds: number;
+  /** Part of the limit kept for scheduled monitor checks. */
+  reserved?: number;
+}
+
 export const RULES = {
-  host: { limit: LIMITS.probesPerHostPerMinute, periodSeconds: 60 },
+  host: { limit: LIMITS.probesPerHostPerMinute, periodSeconds: 60, reserved: LIMITS.reservedForMonitorsPerHost },
+  site: { limit: LIMITS.probesPerSitePerMinute, periodSeconds: 60, reserved: LIMITS.reservedForMonitorsPerSite },
+  probe: { limit: LIMITS.probesPerVisitorPerMinute, periodSeconds: 60 },
   ai: { limit: LIMITS.aiCallsPerMinute, periodSeconds: 60 },
-  investigation: { limit: LIMITS.investigationsPerMinute, periodSeconds: 60 }
-} as const;
+  aiDaily: { limit: LIMITS.aiCallsPerDay, periodSeconds: DAY },
+  investigation: { limit: LIMITS.investigationsPerMinute, periodSeconds: 60 },
+  monitor: { limit: LIMITS.newMonitorsPerDay, periodSeconds: DAY },
+  autoInvestigation: { limit: LIMITS.autoInvestigationsPerDay, periodSeconds: DAY }
+} satisfies Record<string, Rule>;
+
+/** What a rule allows. Only scheduled checks can use the reserved part. */
+export function limitFor(rule: RuleName, scheduled = false): number {
+  const { limit, reserved = 0 }: Rule = RULES[rule];
+  return scheduled ? limit : limit - reserved;
+}
 
 export type RuleName = keyof typeof RULES;
 
@@ -54,11 +83,11 @@ export class RateLimiter extends DurableObject<Env> {
   }
 }
 
-export async function allow(env: Env, rule: RuleName, key: string): Promise<LimitResult> {
-  const { limit, periodSeconds } = RULES[rule];
+export async function allow(env: Env, rule: RuleName, key: string, scheduled = false): Promise<LimitResult> {
+  const { periodSeconds } = RULES[rule];
   try {
     const stub = env.RATE_LIMITER.get(env.RATE_LIMITER.idFromName(`${rule}:${key}`));
-    return await stub.hit(limit, periodSeconds);
+    return await stub.hit(limitFor(rule, scheduled), periodSeconds);
   } catch (err) {
     // If the limiter itself fails, let the request through: a limiter
     // problem shouldn't take the app down.
@@ -67,29 +96,93 @@ export async function allow(env: Env, rule: RuleName, key: string): Promise<Limi
   }
 }
 
+/**
+ * The key a visitor's limits are counted under. An IPv6 user usually has a
+ * whole /64 and can change address at will, so the /64 is the visitor.
+ */
+export function visitorKey(ip: string): string {
+  if (!ip.includes(":")) return ip;
+  const mapped = /^::ffff:(\d+(?:\.\d+){3})$/i.exec(ip);
+  if (mapped) return mapped[1];
+  const [head, tail] = ip.toLowerCase().split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const zeros = tail === undefined ? 0 : Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array<string>(zeros).fill("0"), ...right];
+  return `${groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":")}::/64`;
+}
+
 export function clientIp(request: Request | undefined): string {
-  return request?.headers.get("cf-connecting-ip") ?? "local";
+  return visitorKey(request?.headers.get("cf-connecting-ip") ?? "local");
+}
+
+const waitText = (seconds: number) => (seconds < 120 ? `${seconds} s` : `${Math.ceil(seconds / 60)} min`);
+
+/** A limit of this app was reached. The message is written for the visitor. */
+export class LimitError extends Error {
+  name = "LimitError";
+  constructor(
+    message: string,
+    public readonly retryAfterSeconds = 60
+  ) {
+    super(message);
+  }
+}
+
+/** Counts one Workers AI call, or throws LimitError. `visitor` is null when no visitor asked for it. */
+export async function guardModelCall(env: Env, visitor: string | null): Promise<void> {
+  if (visitor) {
+    const mine = await allow(env, "ai", `ip:${visitor}`);
+    if (!mine.ok) {
+      throw new LimitError(
+        `You've reached this demo's limit of ${LIMITS.aiCallsPerMinute} model calls a minute, which chat and voice share. A question usually takes 2 or 3. Try again in ${waitText(mine.retryAfterSeconds)}.`,
+        mine.retryAfterSeconds
+      );
+    }
+  }
+  const all = await allow(env, "aiDaily", "all");
+  if (!all.ok) {
+    throw new LimitError(
+      `This demo has used its Workers AI budget for the day. Monitors and investigations still work. Try chat again in ${waitText(all.retryAfterSeconds)}.`,
+      all.retryAfterSeconds
+    );
+  }
+}
+
+/** Counts one check a visitor asked for, on any host, or throws LimitError. */
+export async function guardVisitorProbe(env: Env, visitor: string): Promise<void> {
+  const { ok, retryAfterSeconds } = await allow(env, "probe", `ip:${visitor}`);
+  if (!ok) {
+    throw new LimitError(
+      `You've run ${LIMITS.probesPerVisitorPerMinute} checks in the last minute, which is this demo's limit. Try again in ${waitText(retryAfterSeconds)}.`
+    );
+  }
 }
 
 /**
- * Counts one outbound request against a host's limit, or throws
- * ProbeLimitError. Called before every request to a target, redirect hops and
+ * Counts one outbound request against the limits of a host and its site, or
+ * throws ProbeLimitError. Called before every request to a target, redirect hops and
  * edge traces included, so no path can go around the limit.
  */
-export async function guardHost(env: Env, hostname: string): Promise<void> {
+export async function guardHost(env: Env, hostname: string, scheduled = false): Promise<void> {
   const host = hostname.toLowerCase().replace(/\.$/, ""); // "a.com." is the same host as "a.com"
-  const { ok, retryAfterSeconds } = await allow(env, "host", host);
-  if (!ok) throw new ProbeLimitError(host, retryAfterSeconds);
+  const site = getDomain(host, { allowPrivateDomains: true }) ?? host;
+  for (const [rule, key] of [["host", host], ["site", site]] as const) {
+    const { ok, retryAfterSeconds } = await allow(env, rule, key, scheduled);
+    if (!ok) throw new ProbeLimitError(key, retryAfterSeconds, limitFor(rule, scheduled));
+  }
 }
 
-/** Thrown when the app's own per-host probe limit is reached. */
-export class ProbeLimitError extends Error {
+/** Thrown when the app's own limit for a host or its site is reached. */
+export class ProbeLimitError extends LimitError {
   constructor(
     public readonly host: string,
-    retryAfterSeconds: number
+    retryAfterSeconds: number,
+    limit: number = limitFor("host")
   ) {
     super(
-      `This app already sent ${LIMITS.probesPerHostPerMinute} checks to ${host} in the last minute, so it's holding off to avoid hammering the site. Try again in ${retryAfterSeconds} s.`
+      `This app already sent ${limit} checks to ${host} in the last minute, so it's holding off to avoid hammering the site. Try again in ${retryAfterSeconds} s.`,
+      retryAfterSeconds
     );
     this.name = "ProbeLimitError";
   }

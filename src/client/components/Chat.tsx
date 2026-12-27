@@ -6,6 +6,8 @@ import { Markdown } from "./Markdown";
 import { Readout } from "./Readout";
 import { Button } from "./ui";
 import { useVoice } from "./useVoice";
+import { appendTranscript } from "./voice";
+import { LIMITS } from "../../shared/types";
 
 const EXAMPLES = [
   { does: "Check a host", ask: "Is cloudflare.com healthy right now? Check DNS and HTTP." },
@@ -40,9 +42,9 @@ export function Chat({ messages, visible, busy, error, onSend: sendMessage, onRe
     sendMessage(text);
   };
   // A transcript is sent right away, like a voice assistant. If a reply is
-  // still streaming, it waits in the input box instead.
+  // still streaming, or a draft is waiting, it joins the input box instead.
   const voice = useVoice((text) => {
-    if (busy) setInput(text);
+    if (busy || input.trim()) setInput((draft) => appendTranscript(draft, text));
     else onSend(text);
   });
 
@@ -51,10 +53,12 @@ export function Chat({ messages, visible, busy, error, onSend: sendMessage, onRe
     if (el && following.current) el.scrollTop = el.scrollHeight;
   }, [messages, busy, error, visible]);
 
+  const tooLong = input.trim().length - LIMITS.maxMessageChars;
+
   const submit = (e?: FormEvent) => {
     e?.preventDefault();
     const text = input.trim();
-    if (!text || busy) return;
+    if (!text || busy || tooLong > 0) return;
     onSend(text);
     setInput("");
   };
@@ -134,11 +138,16 @@ export function Chat({ messages, visible, busy, error, onSend: sendMessage, onRe
               <Square size={14} fill="currentColor" aria-hidden />
             </button>
           ) : (
-            <button type="submit" disabled={!input.trim()} aria-label="Send" title="Send" className={SEND}>
+            <button type="submit" disabled={!input.trim() || tooLong > 0} aria-label="Send" title="Send" className={SEND}>
               <ArrowUp size={18} strokeWidth={2} aria-hidden />
             </button>
           )}
         </div>
+        {tooLong > 0 && (
+          <p role="status" className="mx-auto mt-2 max-w-3xl px-3 text-[13px] text-bad">
+            {`Too long to send. Cut ${tooLong.toLocaleString()} ${tooLong === 1 ? "character" : "characters"}`}
+          </p>
+        )}
         {voice.error && (
           <p role="alert" className="mx-auto mt-2 max-w-3xl px-3 text-[13px] text-bad">
             {voice.error}

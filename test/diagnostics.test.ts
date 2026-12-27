@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { classify, verdict } from "../src/server/monitoring";
 import {
   coloFromRay,
   dnsLookup,
@@ -125,6 +126,25 @@ describe("httpCheck", () => {
     });
     const r = await httpCheck("https://example.com/", { fetcher, maxRedirects: 3 });
     expect(r.error).toContain("Too many redirects");
+    // The server answered every request, so a loop isn't an outage.
+    expect(r).toMatchObject({ status: 302, reachable: true });
+    expect(classify(r)).toBe("degraded");
+    expect(verdict(r)).toMatch(/^REACHABLE/);
+  });
+
+  it("times the site's requests only, not the rate limiter between them", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const guard = async () => void vi.setSystemTime(Date.now() + 900);
+      const fetcher = async (_url: string, init?: RequestInit) => {
+        vi.setSystemTime(Date.now() + 50);
+        expect(init?.cache).toBe("no-store"); // a cached copy would hide an outage
+        return new Response("ok");
+      };
+      expect((await httpCheck("https://example.com/", { fetcher, guard })).latencyMs).toBe(50);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns network errors as results instead of throwing", async () => {

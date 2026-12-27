@@ -55,3 +55,8 @@ export function micError(err: unknown): string {
   }
   return `Couldn't start the microphone${message ? `: ${message}` : "."}`;
 }
+
+/** Adds a transcript to what the user has already typed, instead of replacing it. */
+export function appendTranscript(draft: string, transcript: string): string {
+  return draft.trim() ? `${draft.trimEnd()} ${transcript}` : transcript;
+}

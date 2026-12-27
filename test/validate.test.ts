@@ -44,6 +44,10 @@ describe("checkHostname / hostnameFrom", () => {
     expect(checkHostname("-bad.example.com").ok).toBe(false);
   });
 
+  it.each(["127.1", "10.1", "0x7f.1", "127.0.0.1", "2130706433"])("refuses %s, an IP address in disguise", (ip) => {
+    expect(hostnameFrom(ip).ok).toBe(false);
+  });
+
   it("extracts the hostname from a URL", () => {
     const r = hostnameFrom("https://api.example.com/v1/health");
     expect(r.ok && r.hostname).toBe("api.example.com");

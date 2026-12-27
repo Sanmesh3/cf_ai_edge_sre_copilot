@@ -29,11 +29,12 @@ import {
 } from "../shared/types";
 import { edgeTrace, httpCheck, type HttpCheckResult, type TraceResult } from "./diagnostics";
 import { applyCheck, findMonitors, isDue, namesOtherHost, outageAction, RecentResults } from "./monitoring";
+import { fitContext } from "./context";
 import { chatSystemPrompt } from "./prompts";
-import { allow, guardHost, ProbeLimitError } from "./ratelimit";
+import { allow, guardHost, guardModelCall, guardVisitorProbe, LimitError, visitorKey } from "./ratelimit";
 import { summarizeChecks, type CheckRow, type CheckSummary } from "./stats";
 import { createTools } from "./tools";
-import { normalizeTarget } from "./validate";
+import { userTarget } from "./validate";
 import type { InvestigationParams } from "./workflow";
 
 /** How many recent chat messages are sent to the model on each turn. */
@@ -56,11 +57,16 @@ const OUTAGE_NOTE = {
   start: "Starting an investigation.",
   covered: "An investigation for this outage is already open.",
   wait: "An investigation will start as soon as a slot is free.",
+  cooldown: `It was investigated less than ${LIMITS.investigationCooldownMinutes} minutes ago. If it stays down, a new investigation will follow.`,
+  limited: "This demo's daily limit for automatic investigations is used up. You can still start one yourself.",
   failed: "The investigation couldn't start."
 } as const;
 
-/** An investigation can't start right now because of a limit. Worth trying again later. */
-class InvestigationLimitError extends Error {}
+/** Every investigation slot of this session is taken. */
+class NoSlotError extends LimitError {}
+
+const WORKFLOW = "INCIDENT_WORKFLOW";
+const MINUTE = 60_000;
 
 /** A chat reply that doesn't come from the model, e.g. when a visitor is rate-limited. */
 function plainReply(text: string): Response {
@@ -119,21 +125,51 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       generated_by TEXT NOT NULL,
       created_at INTEGER NOT NULL
     )`;
+    // Who added each monitor, so its automatic investigations count against
+    // that visitor. Kept out of the agent state, which is sent to the browser.
+    this.sql`CREATE TABLE IF NOT EXISTS monitor_owners (
+      monitor_id TEXT PRIMARY KEY,
+      visitor TEXT NOT NULL
+    )`;
     this.#tablesReady = true;
   }
 
   async onStart() {
     this.#ensureTables();
+    this.#pruneChecks();
     // Re-arm the monitor loop after a deploy or eviction.
     await this.#syncMonitorSchedule();
+    // A restart can interrupt an investigation as it starts.
+    if (this.state.incidents.some((i) => i.status === "investigating")) await this.#scheduleInvestigationCheck();
   }
 
-  // Remember each connection's client IP for the per-visitor rate limits.
-  onConnect(connection: Connection, ctx: ConnectionContext) {
-    connection.setState({ ip: ctx.request.headers.get("cf-connecting-ip") ?? "local" });
+  async onConnect(connection: Connection, ctx: ConnectionContext) {
+    // Remember each connection's visitor for the per-visitor rate limits.
+    connection.setState({ ip: visitorKey(ctx.request.headers.get("cf-connecting-ip") ?? "local") });
+    await this.#postponeExpiry();
   }
 
-  /** Client IP of the WebSocket that triggered this call, or null for alarms and workflows. */
+  /** Restarts the countdown to deleting this session. */
+  async #postponeExpiry() {
+    for (const s of await this.listSchedules()) {
+      if (s.callback === "expireSession") await this.cancelSchedule(s.id);
+    }
+    await this.schedule(LIMITS.sessionIdleDays * 86_400, "expireSession");
+  }
+
+  /** Scheduled callback: deletes a session nobody has opened for a week, so storage doesn't grow forever. */
+  async expireSession() {
+    const inUse = [...this.getConnections()].length > 0 || this.state.monitors.length > 0;
+    if (inUse) await this.schedule(LIMITS.sessionIdleDays * 86_400, "expireSession");
+    else await this.destroy();
+  }
+
+  #pruneChecks() {
+    this.#ensureTables();
+    this.sql`DELETE FROM checks WHERE ts < ${Date.now() - LIMITS.checkRetentionDays * 86_400_000}`;
+  }
+
+  /** Visitor (see visitorKey) behind the WebSocket that triggered this call, or null for alarms and workflows. */
   #callerIp(): string | null {
     const state = getCurrentAgent().connection?.state as { ip?: string } | null | undefined;
     return state?.ip ?? null;
@@ -145,19 +181,16 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
 
   async onChatMessage(_onFinish: unknown, options?: OnChatMessageOptions) {
     const ip = this.#callerIp();
-    const limited = ip ? await allow(this.env, "ai", `ip:${ip}`) : null;
-    if (limited && !limited.ok) {
-      return plainReply(
-        `You're sending messages faster than this demo allows (${LIMITS.aiCallsPerMinute} a minute per visitor, to protect the shared Workers AI quota). Try again in ${limited.retryAfterSeconds} seconds.`
-      );
+    try {
+      await guardModelCall(this.env, ip);
+    } catch (err) {
+      if (err instanceof LimitError) return plainReply(err.message);
+      throw err;
     }
     const ai = createAI({ binding: this.env.AI });
 
-    // Send only the recent turns, starting at a user message. Older turns
-    // stay in storage and in the UI. This keeps us well inside the context.
-    let recent = this.messages.slice(-CONTEXT_MESSAGES);
-    const firstUser = recent.findIndex((m) => m.role === "user");
-    if (firstUser > 0) recent = recent.slice(firstUser);
+    // Send only the recent turns that fit. Older turns stay in storage and in the UI.
+    const recent = fitContext(this.messages, CONTEXT_MESSAGES);
 
     const result = streamText({
       model: ai(MODEL_ID, { sessionAffinity: this.sessionAffinity }),
@@ -168,13 +201,19 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       }),
       tools: createTools(this),
       temperature: 0.2,
-      stopWhen: stepCountIs(8),
+      stopWhen: stepCountIs(6),
+      // Each step is another model call, so each one counts. The first was counted above.
+      prepareStep: async ({ stepNumber }) => {
+        if (stepNumber > 0) await guardModelCall(this.env, ip);
+        return {};
+      },
       abortSignal: options?.abortSignal
     });
 
     return result.toUIMessageStreamResponse({
       // Send the client a readable reason instead of a generic failure.
       onError: (error) => {
+        if (error instanceof LimitError) return error.message;
         console.error("chat stream error", error);
         return `The model call failed: ${describeError(error)}`;
       }
@@ -191,18 +230,29 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
    * Every HTTP check from chat, monitors and the panel goes through here.
    * A chat check can reuse a result from the last few seconds (the model
    * sometimes asks twice), and every real request, redirects included, counts
-   * against the app-wide per-host limit. Throws ProbeLimitError when that limit is reached.
+   * against the app-wide per-host limit. Checks a visitor asks for also count
+   * against that visitor. Throws LimitError when a limit is reached.
    */
-  async probe(url: string, { reuseRecent = false } = {}): Promise<HttpCheckResult & { reused?: boolean }> {
+  async probe(
+    url: string,
+    { reuseRecent = false, scheduled = false } = {}
+  ): Promise<HttpCheckResult & { reused?: boolean }> {
     const cached = reuseRecent ? this.#recentChecks.get(url, Date.now()) : undefined;
     if (cached) return { ...cached, reused: true };
-    const result = await httpCheck(url, { timeoutMs: 8000, guard: (host) => guardHost(this.env, host) });
+    await this.#guardCaller();
+    const result = await httpCheck(url, { timeoutMs: 8000, guard: (host) => guardHost(this.env, host, scheduled) });
     this.#recentChecks.set(url, result);
     return result;
   }
 
-  /** Edge trace for the chat. Counts against the per-host limit like a probe. */
+  async #guardCaller() {
+    const ip = this.#callerIp();
+    if (ip) await guardVisitorProbe(this.env, ip);
+  }
+
+  /** Edge trace for the chat. Counts against the same limits as a probe. */
   async trace(hostname: string): Promise<TraceResult> {
+    await this.#guardCaller();
     await guardHost(this.env, hostname);
     return edgeTrace(hostname);
   }
@@ -236,7 +286,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
 
   @callable()
   async addMonitor(rawUrl: string, intervalMinutes?: number): Promise<Monitor> {
-    const target = normalizeTarget(rawUrl);
+    const target = userTarget(rawUrl);
     if (!target.ok) throw new Error(target.reason);
     const url = target.url.toString();
 
@@ -260,6 +310,17 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     if (this.state.monitors.length >= LIMITS.maxMonitors) {
       throw new Error(`You can watch up to ${LIMITS.maxMonitors} endpoints. Remove one first.`);
     }
+    const ip = this.#callerIp();
+    if (ip) {
+      const mine = await allow(this.env, "monitor", `ip:${ip}`);
+      if (!mine.ok) {
+        throw new LimitError(`You've added ${LIMITS.newMonitorsPerDay} monitors in a day, which is this demo's limit.`);
+      }
+      // Another call may have added a monitor while this one waited.
+      if (this.state.monitors.some((m) => m.url === url) || this.state.monitors.length >= LIMITS.maxMonitors) {
+        return this.addMonitor(rawUrl, intervalMinutes);
+      }
+    }
 
     const now = Date.now();
     const monitor: Monitor = {
@@ -281,16 +342,18 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       backoffUntil: null
     };
     this.#setMonitors([...this.state.monitors, monitor]);
+    if (ip) {
+      this.#ensureTables();
+      this.sql`INSERT OR REPLACE INTO monitor_owners (monitor_id, visitor) VALUES (${monitor.id}, ${ip})`;
+    }
     await this.#syncMonitorSchedule();
 
     // Run the first check right away so the user gets a baseline immediately.
     // If the per-host limit is reached, the scheduled check picks it up later.
     try {
-      const result = await this.probe(url);
-      this.recordCheck(url, result, "monitor");
-      await this.#applyMonitorResult(monitor.id, result);
+      await this.#checkMonitor(monitor, "monitor");
     } catch (err) {
-      if (!(err instanceof ProbeLimitError)) throw err;
+      if (!(err instanceof LimitError)) throw err;
     }
     return this.state.monitors.find((m) => m.id === monitor.id) ?? monitor;
   }
@@ -298,7 +361,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   @callable()
   async removeMonitor(monitorId: string): Promise<boolean> {
     const before = this.state.monitors.length;
-    this.#setMonitors(this.state.monitors.filter((m) => m.id !== monitorId));
+    this.#dropMonitors([monitorId]);
     await this.#syncMonitorSchedule();
     return this.state.monitors.length < before;
   }
@@ -332,10 +395,27 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   async checkNow(monitorId: string): Promise<Monitor | null> {
     const monitor = this.state.monitors.find((m) => m.id === monitorId);
     if (!monitor) return null;
-    const result = await this.probe(monitor.url);
-    this.recordCheck(monitor.url, result, "manual");
-    await this.#applyMonitorResult(monitorId, result);
+    await this.#checkMonitor(monitor, "manual");
     return this.state.monitors.find((m) => m.id === monitorId) ?? null;
+  }
+
+  #checksInFlight = new Map<string, Promise<void>>();
+
+  /**
+   * Probes a monitor and applies the result. If a check of the same monitor is
+   * already running, this waits for that one, so a double-click or a click
+   * during a scheduled check can't count one blip twice.
+   */
+  #checkMonitor(monitor: Monitor, source: "monitor" | "manual", scheduled = false): Promise<void> {
+    const running = this.#checksInFlight.get(monitor.id);
+    if (running) return running;
+    const check = (async () => {
+      const result = await this.probe(monitor.url, { scheduled });
+      this.recordCheck(monitor.url, result, source);
+      await this.#applyMonitorResult(monitor.id, result);
+    })().finally(() => this.#checksInFlight.delete(monitor.id));
+    this.#checksInFlight.set(monitor.id, check);
+    return check;
   }
 
   /** Scheduled callback: runs every 60s while at least one monitor exists. */
@@ -344,7 +424,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     const live = this.state.monitors.filter((m) => m.expiresAt > now);
     if (live.length !== this.state.monitors.length) {
       const expired = this.state.monitors.filter((m) => m.expiresAt <= now);
-      this.#setMonitors(live);
+      this.#dropMonitors(expired.map((m) => m.id));
       this.#alert({
         type: "alert",
         level: "info",
@@ -354,30 +434,22 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     }
 
     const due = live.filter((m) => isDue(m, now));
-    const results = await Promise.all(
-      due.map(async (m) => {
-        try {
-          return [m, await this.probe(m.url)] as const;
-        } catch (err) {
-          if (err instanceof ProbeLimitError) return [m, null] as const; // try again next round
-          throw err;
-        }
-      })
+    await Promise.all(
+      due.map((m) =>
+        this.#checkMonitor(m, "monitor", true).catch((err) => {
+          // Our own limit: try again next round. The panel marks the monitor as overdue.
+          if (!(err instanceof LimitError)) console.error(`check of ${m.url} failed`, err);
+        })
+      )
     );
-    for (const [m, result] of results) {
-      if (!result) continue;
-      this.recordCheck(m.url, result, "monitor");
-      await this.#applyMonitorResult(m.id, result);
-    }
 
+    await this.#reconcileInvestigations();
     // Outages that had to wait for a free investigation slot.
     for (const m of this.state.monitors) {
       if (m.investigationPending && m.lastStatus === "down") await this.#investigateOutage(m.id);
     }
 
-    this.#ensureTables();
-    const cutoff = now - LIMITS.checkRetentionDays * 86_400_000;
-    this.sql`DELETE FROM checks WHERE ts < ${cutoff}`;
+    this.#pruneChecks();
     await this.#syncMonitorSchedule();
   }
 
@@ -389,6 +461,13 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     // The rules live in monitoring.ts (applyCheck), where they are unit tested.
     const { monitor: next, event } = applyCheck(monitor, result);
     this.#setMonitors(this.state.monitors.map((m) => (m.id === monitorId ? next : m)));
+    const isOpen = (i: Incident) => i.url === monitor.url && (i.status === "investigating" || i.status === "analyzed");
+    if (next.lastStatus === "up" && event?.kind !== "recovered") {
+      // An outage that ended in rate limiting, then a failure, never got its "recovered" event.
+      for (const i of this.state.incidents.filter((i) => isOpen(i) && i.source === "monitor")) {
+        this.#patchIncident(i.id, { status: "resolved", resolvedAt: Date.now() });
+      }
+    }
     if (!event) return;
 
     if (event.kind === "rate-limited") {
@@ -414,16 +493,23 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
         detail: `${event.reason}. The server is up, so this isn't counted as an outage. Check the path, auth or access rules.`
       });
     } else {
-      const open = this.state.incidents.filter(
-        (i) => i.url === monitor.url && i.status !== "resolved" && i.status !== "failed"
-      );
-      for (const i of open) this.#patchIncident(i.id, { status: "resolved", resolvedAt: Date.now() });
+      const downMinutes =
+        event.downSince === null ? undefined : Math.max(1, Math.round((event.upAt - event.downSince) / MINUTE));
+      for (const i of this.state.incidents.filter(isOpen)) {
+        // Only an incident from this outage gets its duration.
+        const during = event.downSince !== null && i.openedAt >= event.downSince;
+        this.#patchIncident(i.id, {
+          status: "resolved",
+          resolvedAt: Date.now(),
+          ...(during && downMinutes ? { downMinutes } : {})
+        });
+      }
       this.#alert({
         type: "alert",
         level: "success",
         title: `${monitor.url} recovered`,
-        detail: event.downSince !== null
-          ? `Back up after ${Math.max(1, Math.round((result.checkedAt - event.downSince) / 60_000))} min (HTTP ${result.status}, ${result.latencyMs} ms).`
+        detail: downMinutes
+          ? `It was down for about ${downMinutes} min (now HTTP ${result.status}, ${result.latencyMs} ms).`
           : `HTTP ${result.status}, ${result.latencyMs} ms.`
       });
     }
@@ -437,20 +523,28 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   async #investigateOutage(monitorId: string): Promise<keyof typeof OUTAGE_NOTE> {
     const monitor = this.state.monitors.find((m) => m.id === monitorId);
     if (!monitor) return "failed";
-    const action = outageAction(this.state.incidents, monitor.url, monitor.downSince ?? Date.now());
-    this.#patchMonitor(monitorId, { investigationPending: action === "wait" });
+    const now = Date.now();
+    const action = outageAction(this.state.incidents, monitor.url, monitor.downSince ?? now, now);
+    this.#patchMonitor(monitorId, { investigationPending: action === "wait" || action === "cooldown" });
     if (action !== "start") return action;
 
     const reason = monitor.lastError ?? `HTTP ${monitor.lastHttpStatus}`;
     try {
-      await this.startInvestigation(
+      this.#requireSlot(); // before counting against the daily limit
+      const [owner] = this.sql<{ visitor: string }>`SELECT visitor FROM monitor_owners WHERE monitor_id = ${monitorId}`;
+      const key = owner ? `ip:${owner.visitor}` : `monitor:${monitorId}`;
+      if (!(await allow(this.env, "autoInvestigation", key)).ok) {
+        this.#patchMonitor(monitorId, { investigationPending: true });
+        return "limited";
+      }
+      await this.#openInvestigation(
         monitor.url,
         `Monitor saw ${monitor.consecutiveFailures} consecutive failed checks (${reason}).`,
         "monitor"
       );
       return "start";
     } catch (err) {
-      if (err instanceof InvestigationLimitError) {
+      if (err instanceof NoSlotError) {
         this.#patchMonitor(monitorId, { investigationPending: true });
         return "wait";
       }
@@ -461,6 +555,12 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
 
   #patchMonitor(id: string, patch: Partial<Monitor>) {
     this.#setMonitors(this.state.monitors.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  }
+
+  #dropMonitors(ids: string[]) {
+    this.#setMonitors(this.state.monitors.filter((m) => !ids.includes(m.id)));
+    this.#ensureTables();
+    for (const id of ids) this.sql`DELETE FROM monitor_owners WHERE monitor_id = ${id}`;
   }
 
   #setMonitors(monitors: Monitor[]) {
@@ -486,26 +586,36 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     symptom: string,
     source: Incident["source"] = "ui"
   ): Promise<Incident> {
-    const target = normalizeTarget(rawUrl);
+    const target = userTarget(rawUrl);
     if (!target.ok) throw new Error(target.reason);
     const url = target.url.toString();
 
-    // Visitors (not the monitor loop) are limited per IP across all their sessions.
+    // A slot may be held by an investigation that died without saying so.
+    await this.#reconcileInvestigations();
+    this.#requireSlot();
     const ip = this.#callerIp();
     const limited = ip ? await allow(this.env, "investigation", `ip:${ip}`) : null;
     if (limited && !limited.ok) {
-      throw new InvestigationLimitError(
+      throw new LimitError(
         `You've started ${LIMITS.investigationsPerMinute} investigations in the last minute. Try again in ${limited.retryAfterSeconds} s.`
       );
     }
+    // Only this agent opens incidents as "monitor", whatever a client sends.
+    return this.#openInvestigation(url, symptom, source === "chat" ? "chat" : "ui");
+  }
 
+  #requireSlot() {
     const running = this.state.incidents.filter((i) => i.status === "investigating").length;
     if (running >= LIMITS.maxConcurrentInvestigations) {
-      throw new InvestigationLimitError(
-        `${running} investigations are already running. Wait for one to finish first.`
-      );
+      throw new NoSlotError(`${running} investigations are already running. Wait for one to finish first.`);
     }
+  }
 
+  async #openInvestigation(url: string, symptom: string, source: Incident["source"]): Promise<Incident> {
+    this.#requireSlot();
+    // Saved with the incident before the workflow exists, so that a restart in
+    // between leaves an incident whose workflow can be looked up.
+    const workflowId = `wf_${crypto.randomUUID()}`;
     const incident: Incident = {
       id: shortId("INC"),
       url,
@@ -516,17 +626,15 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
       headline: null,
       openedAt: Date.now(),
       resolvedAt: null,
-      workflowId: null,
+      workflowId,
       progress: { step: "queued", message: "Starting workflow", percent: 0.02 }
     };
     this.#upsertIncident(incident);
 
     try {
       const params: InvestigationParams = { incidentId: incident.id, url, symptom: incident.symptom };
-      const workflowId = await this.runWorkflow("INCIDENT_WORKFLOW", params, {
-        metadata: { incidentId: incident.id }
-      });
-      this.#patchIncident(incident.id, { workflowId });
+      await this.runWorkflow(WORKFLOW, params, { id: workflowId, metadata: { incidentId: incident.id } });
+      await this.#scheduleInvestigationCheck();
     } catch (err) {
       this.#patchIncident(incident.id, {
         status: "failed",
@@ -538,18 +646,79 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     return this.state.incidents.find((i) => i.id === incident.id) ?? incident;
   }
 
+  async #scheduleInvestigationCheck() {
+    await this.schedule(LIMITS.investigationStaleMinutes * 60 + 5, "checkInvestigations");
+  }
+
+  /** Scheduled callback: catches investigations that ended without reporting back. */
+  async checkInvestigations() {
+    await this.#reconcileInvestigations();
+    if (this.state.incidents.some((i) => i.status === "investigating")) await this.#scheduleInvestigationCheck();
+  }
+
+  /**
+   * Asks Workflows about each investigation that has run too long, and closes
+   * the ones that are over. Without this, a lost workflow would hold one of
+   * the session's slots forever.
+   */
+  async #reconcileInvestigations() {
+    const age = (i: Incident) => Date.now() - i.openedAt;
+    const stale = this.state.incidents.filter(
+      (i) => i.status === "investigating" && age(i) > LIMITS.investigationStaleMinutes * MINUTE
+    );
+    for (const i of stale) {
+      let running = false;
+      try {
+        const { status } = i.workflowId ? await this.getWorkflowStatus(WORKFLOW, i.workflowId) : { status: "unknown" };
+        running = ["queued", "running", "waiting", "paused", "waitingForPause"].includes(status);
+      } catch (err) {
+        // Only "no such workflow" is an answer. Anything else may be a passing problem.
+        running = !/not.?found|does not exist/i.test(String(err));
+      }
+      if (running && age(i) < LIMITS.investigationMaxMinutes * MINUTE) continue;
+      if (running) await this.#stopWorkflow(i);
+      if (this.state.incidents.find((x) => x.id === i.id)?.status !== "investigating") continue;
+      this.#failInvestigation(i.id, "the workflow stopped without sending a report");
+    }
+  }
+
+  async #stopWorkflow(incident: Incident) {
+    if (!incident.workflowId) return;
+    await this.terminateWorkflow(incident.workflowId).catch((err: unknown) =>
+      console.warn(`couldn't stop the workflow of ${incident.id}`, err)
+    );
+  }
+
+  #failInvestigation(incidentId: string, reason: string) {
+    const incident = this.state.incidents.find((i) => i.id === incidentId);
+    if (incident?.status !== "investigating") return;
+    this.#patchIncident(incidentId, {
+      status: "failed",
+      headline: `Investigation failed: ${reason.slice(0, 200)}`,
+      progress: null
+    });
+    this.#alert({ type: "alert", level: "warning", title: `Investigation ${incidentId} failed`, detail: reason });
+    // If a monitor asked for it and the endpoint is still down, try again
+    // next round. outageAction gives up after a few failures.
+    const monitor = this.state.monitors.find((m) => m.url === incident.url);
+    if (incident.source === "monitor" && monitor?.lastStatus === "down") {
+      this.#patchMonitor(monitor.id, { investigationPending: true });
+    }
+  }
+
   /** Called by IncidentWorkflow over RPC when the report is ready. */
   completeInvestigation(incidentId: string, report: Omit<IncidentReport, "createdAt">) {
     this.#ensureTables();
+    const incident = this.state.incidents.find((i) => i.id === incidentId);
+    if (!incident) return; // dropped from the list, so nobody could open the report
     const createdAt = Date.now();
     this.sql`INSERT OR REPLACE INTO incident_reports
       (incident_id, severity, category, headline, report, generated_by, created_at)
-      VALUES (${incidentId}, ${report.severity}, ${report.category}, ${report.headline},
+      VALUES (${incidentId}, ${report.severity ?? "none"}, ${report.category}, ${report.headline},
               ${report.reportMarkdown}, ${report.generatedBy}, ${createdAt})`;
 
-    const incident = this.state.incidents.find((i) => i.id === incidentId);
     this.#patchIncident(incidentId, {
-      status: incident?.status === "resolved" ? "resolved" : "analyzed",
+      status: incident.status === "resolved" ? "resolved" : "analyzed",
       severity: report.severity,
       headline: report.headline,
       progress: null
@@ -557,7 +726,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     this.#alert({
       type: "alert",
       level: report.severity === "sev1" ? "critical" : report.severity === "sev2" ? "warning" : "info",
-      title: `Investigation ${incidentId} finished: ${report.severity.toUpperCase()}`,
+      title: `Investigation ${incidentId} finished${report.severity ? `: ${report.severity.toUpperCase()}` : ""}`,
       detail: report.headline
     });
   }
@@ -567,7 +736,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     this.#ensureTables();
     const [row] = this.sql<{
       incident_id: string;
-      severity: IncidentReport["severity"];
+      severity: NonNullable<IncidentReport["severity"]> | "none";
       category: string;
       headline: string;
       report: string;
@@ -577,7 +746,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
     if (!row) return null;
     return {
       incidentId: row.incident_id,
-      severity: row.severity,
+      severity: row.severity === "none" ? null : row.severity,
       category: row.category,
       headline: row.headline,
       reportMarkdown: row.report,
@@ -587,10 +756,15 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
   }
 
   @callable()
-  resolveIncident(incidentId: string): boolean {
+  async resolveIncident(incidentId: string): Promise<boolean> {
     const incident = this.state.incidents.find((i) => i.id === incidentId);
-    if (!incident || incident.status === "investigating") return false;
-    this.#patchIncident(incidentId, { status: "resolved", resolvedAt: Date.now() });
+    if (!incident) return false;
+    if (incident.status === "investigating") {
+      // A normal run finishes long before this, so it must be stuck.
+      if (Date.now() - incident.openedAt < LIMITS.investigationStaleMinutes * MINUTE) return false;
+      await this.#stopWorkflow(incident);
+    }
+    this.#patchIncident(incidentId, { status: "resolved", resolvedAt: Date.now(), progress: null });
     return true;
   }
 
@@ -610,13 +784,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
 
   async onWorkflowError(_workflowName: string, workflowId: string, error: string) {
     const incident = this.state.incidents.find((i) => i.workflowId === workflowId);
-    if (!incident) return;
-    this.#patchIncident(incident.id, {
-      status: "failed",
-      headline: `Investigation failed: ${error.slice(0, 200)}`,
-      progress: null
-    });
-    this.#alert({ type: "alert", level: "warning", title: `Investigation ${incident.id} failed`, detail: error });
+    if (incident) this.#failInvestigation(incident.id, error);
   }
 
   #upsertIncident(incident: Incident) {
@@ -632,6 +800,9 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
         }
       }
       if (idx === -1) break;
+      this.#ensureTables();
+      this.sql`DELETE FROM incident_reports WHERE incident_id = ${incidents[idx].id}`;
+      if (incidents[idx].workflowId) this.deleteWorkflow(incidents[idx].workflowId!);
       incidents = incidents.filter((_, n) => n !== idx);
     }
     this.setState({ ...this.state, incidents });

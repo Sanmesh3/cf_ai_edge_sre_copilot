@@ -54,9 +54,10 @@ describe("POST /api/transcribe", () => {
     for (const [, input] of ai.mock.calls) expect(input).not.toHaveProperty("language");
   });
 
-  it("accepts requests with no Origin header, such as curl", async () => {
-    const { env } = setup();
-    expect((await transcribe(post(CLIP, { origin: null }), env)).status).toBe(200);
+  it("refuses requests with no Origin header, such as plain curl", async () => {
+    const { env, ai } = setup();
+    expect((await transcribe(post(CLIP, { origin: null }), env)).status).toBe(403);
+    expect(ai).not.toHaveBeenCalled();
   });
 
   it("refuses audio posted from another site's page", async () => {
@@ -92,6 +93,18 @@ describe("POST /api/transcribe", () => {
     expect((await transcribe(declared, env)).status).toBe(413);
     const real = post(new Uint8Array(LIMITS.maxAudioBytes + 1));
     expect((await transcribe(real, env)).status).toBe(413);
+
+    // With no declared size, reading stops at the cap instead of taking it all in.
+    let sent = 0;
+    const endless = new ReadableStream({
+      pull(c) {
+        sent += 100_000;
+        c.enqueue(new Uint8Array(100_000));
+      }
+    });
+    const init = { method: "POST", headers: { origin: APP }, body: endless, duplex: "half" };
+    expect((await transcribe(new Request(`${APP}/api/transcribe`, init), env)).status).toBe(413);
+    expect(sent).toBeLessThan(LIMITS.maxAudioBytes + 400_000);
     expect(ai).not.toHaveBeenCalled();
   });
 
@@ -103,7 +116,7 @@ describe("POST /api/transcribe", () => {
     const res = await transcribe(post(), env);
     expect(res.status).toBe(429);
     expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect(((await res.json()) as { error: string }).error).toContain(`${LIMITS.aiCallsPerMinute} a minute`);
+    expect(((await res.json()) as { error: string }).error).toContain(`${LIMITS.aiCallsPerMinute} model calls a minute`);
     expect(ai).toHaveBeenCalledTimes(LIMITS.aiCallsPerMinute);
 
     // Chat checks the same "ai" key for this IP, so it is limited too...

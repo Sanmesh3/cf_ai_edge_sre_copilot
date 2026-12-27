@@ -5,7 +5,9 @@
 // useful if Workers AI is unavailable.
 
 import type { Severity } from "../shared/types";
-import type { DnsResult, HttpCheckResult, TraceResult } from "./diagnostics";
+import { EDGE_ERRORS, type DnsResult, type HttpCheckResult, type TraceResult } from "./diagnostics";
+import { isOutage } from "./monitoring";
+import { untrusted } from "./prompts";
 import type { CheckSummary } from "./stats";
 
 export interface Evidence {
@@ -21,6 +23,7 @@ export interface Evidence {
 export type FindingCategory =
   | "dns"
   | "connectivity"
+  | "tls"
   | "origin-error"
   | "http-5xx"
   | "http-4xx"
@@ -31,14 +34,15 @@ export type FindingCategory =
   | "healthy";
 
 export interface Finding {
-  severity: Severity;
+  /** Suggested from symptoms alone. Null when there is no incident to rate. */
+  severity: Severity | null;
   category: FindingCategory;
   headline: string;
   signals: string[];
   nextSteps: string[];
 }
 
-/** What each Cloudflare 52x status means. */
+/** What each 52x status means for a site proxied by Cloudflare. EDGE_ERRORS covers the rest. */
 export const CLOUDFLARE_5XX: Record<number, string> = {
   520: "the origin returned an empty, unknown, or unexpected response",
   521: "the origin web server refused the connection (it is down or blocking Cloudflare IPs)",
@@ -70,17 +74,24 @@ export function triage(e: Evidence): Finding {
       (a.dnssecValidated ? ", DNSSEC validated" : "")
   );
   const cnames = cname.answers.filter((x) => x.type === "CNAME").map((x) => x.data);
-  if (cnames.length) signals.push(`CNAME chain: ${cnames.join(" -> ")}`);
+  if (cnames.length) signals.push(`CNAME chain: ${cnames.map((c) => untrusted(c)).join(" -> ")}`);
   if (e.trace.proxied) {
     signals.push(
-      `Proxied by Cloudflare (trace colo ${e.trace.colo}, ${e.trace.httpVersion ?? "?"}, ${e.trace.tlsVersion ?? "?"})`
+      `Proxied by Cloudflare (trace ${[e.trace.colo, e.trace.httpVersion, e.trace.tlsVersion].map((x) => untrusted(x ?? "?", 40)).join(", ")})`
     );
   } else if (e.trace.proxied === null) {
     signals.push(`Cloudflare proxying unknown (${e.trace.error ?? "the edge trace failed"})`);
   }
 
-  // 1. DNS failures. Nothing else matters if the name doesn't resolve.
-  if (a.rcode === "NXDOMAIN") {
+  // The server itself answered at least once, whatever it said. A 52x doesn't
+  // count: Cloudflare's network writes those when the server gave no proper answer.
+  const serverAnswered = e.probes.some((p) => p.status !== null && !EDGE_ERRORS[p.status]);
+
+  // 1. DNS failures. If the server answered, the name does resolve, so one bad
+  // lookup is only worth a note.
+  if (serverAnswered) {
+    if (addresses.length === 0) signals.push("DNS lookups gave no address, but the server answered over HTTP");
+  } else if (a.rcode === "NXDOMAIN") {
     return {
       severity: "sev1",
       category: "dns",
@@ -92,8 +103,7 @@ export function triage(e: Evidence): Finding {
         "Check NS delegation at the parent zone (`dig NS <domain> +trace`)."
       ]
     };
-  }
-  if (a.rcode === "SERVFAIL") {
+  } else if (addresses.length === 0 && (a.rcode === "SERVFAIL" || aaaa.rcode === "SERVFAIL")) {
     return {
       severity: "sev1",
       category: "dns",
@@ -105,8 +115,7 @@ export function triage(e: Evidence): Finding {
         "Compare with an unvalidated query (`dig +cd`) to isolate DNSSEC."
       ]
     };
-  }
-  if (addresses.length === 0 && !a.error) {
+  } else if (addresses.length === 0 && !a.error && !aaaa.error) {
     return {
       severity: "sev1",
       category: "dns",
@@ -120,25 +129,40 @@ export function triage(e: Evidence): Finding {
   }
 
   // 2. HTTP probes.
-  const statuses = e.probes.map((p) => p.status ?? "error").join(", ");
-  signals.push(`HTTP probes (${e.probes.length}): ${statuses}`);
+  if (e.probes.length === 0) {
+    return {
+      severity: null,
+      category: "inconclusive",
+      headline: `No HTTP probes ran against ${e.hostname}`,
+      signals: [...signals, "This app's per-host check limit was reached, so it sent no HTTP probes"],
+      nextSteps: [
+        "Run the investigation again in a minute, once the per-host limit resets.",
+        "Check the site from a browser in the meantime."
+      ]
+    };
+  }
+  const outcome = (p: HttpCheckResult) => (p.status === null ? (p.error ?? "no response") : `HTTP ${p.status}`);
+  const total = e.probes.length;
+  signals.push(`HTTP probes (${total}): ${e.probes.map((p) => p.status ?? "error").join(", ")}`);
   const colos = [...new Set(e.probes.map((p) => p.colo).filter(Boolean))];
   if (colos.length) signals.push(`Probed from colo(s): ${colos.join(", ")}`);
 
-  // A rate-limited probe (HTTP 429 or a bot challenge) proves the server
-  // answered, but says nothing about its health. Judge the rest without it.
+  // Sort the probes by what each one proves. A rate-limited probe (HTTP 429 or
+  // a bot challenge) shows the server is up but says nothing about its health.
   const throttled = e.probes.filter((p) => p.throttled);
-  const probes = e.probes.filter((p) => !p.throttled);
+  const failed = e.probes.filter((p) => !p.throttled && isOutage(p.status));
+  const rejected = e.probes.filter((p) => !p.throttled && !p.ok && !isOutage(p.status));
+  const good = e.probes.filter((p) => p.ok);
   if (throttled.length) {
     const wait = throttled.find((p) => p.retryAfterSeconds !== null)?.retryAfterSeconds;
     signals.push(
-      `${throttled.length} of ${e.probes.length} probes were rate-limited (HTTP ${throttled[0].status})` +
+      `${throttled.length} of ${total} probes were rate-limited (HTTP ${throttled[0].status})` +
         (wait != null ? `, Retry-After ${wait} s` : "")
     );
   }
-  if (throttled.length > 0 && probes.length === 0) {
+  if (throttled.length === total) {
     return {
-      severity: "sev3",
+      severity: null,
       category: "rate-limited",
       headline: `${e.hostname} is reachable but rate-limits automated probes (HTTP ${throttled[0].status})`,
       signals,
@@ -149,27 +173,30 @@ export function triage(e: Evidence): Finding {
       ]
     };
   }
-  if (e.probes.length === 0) {
+
+  // Some probes failed and the server answered others, so it isn't fully down.
+  if (failed.length > 0 && failed.length < total) {
     return {
-      severity: "sev3",
-      category: "inconclusive",
-      headline: `No HTTP probes ran against ${e.hostname}`,
-      signals: [...signals, "This app's per-host check limit was reached, so it sent no HTTP probes"],
+      severity: "sev2",
+      category: "flapping",
+      headline: `${e.hostname} is flapping: ${failed.length} of ${total} probes failed (${outcome(failed[0])})`,
+      signals,
       nextSteps: [
-        "DNS answered. Run the investigation again in a minute, once the per-host limit resets.",
-        "Check the site from a browser in the meantime."
+        "Intermittent failures often mean one unhealthy backend behind a load balancer: check per-instance health.",
+        "Check for resource exhaustion (connections, memory, rate limits) on the origin.",
+        "Keep watching the endpoint to measure the failure rate over time."
       ]
     };
   }
-  const failed = probes.filter((p) => !p.ok);
-  const errored = probes.filter((p) => p.status === null);
 
-  if (failed.length === probes.length && probes.length > 0) {
-    if (errored.length === probes.length) {
+  if (failed.length === total) {
+    const outcomes = [...new Set(failed.map(outcome))];
+    const code = failed.find((p) => p.status !== null)?.status ?? null;
+    if (code === null) {
       return {
         severity: "sev1",
         category: "connectivity",
-        headline: `${e.hostname} is unreachable: ${errored[0].error ?? "connection failed"}`,
+        headline: `${e.hostname} is unreachable: ${outcomes[0]}`,
         signals,
         nextSteps: [
           "Check that the origin is listening on 443/80 and that firewalls allow inbound traffic.",
@@ -178,9 +205,7 @@ export function triage(e: Evidence): Finding {
         ]
       };
     }
-    const first = probes.find((p) => p.status !== null)!;
-    const code = first.status!;
-    if (CLOUDFLARE_5XX[code]) {
+    if (EDGE_ERRORS[code] && e.trace.proxied) {
       signals.push(`HTTP ${code}: ${CLOUDFLARE_5XX[code]}`);
       return {
         severity: "sev1",
@@ -194,47 +219,68 @@ export function triage(e: Evidence): Finding {
         ]
       };
     }
-    if (code >= 500) {
+    if (EDGE_ERRORS[code]) {
+      // Not known to be behind Cloudflare, so there may be no proxy or origin to talk about.
+      signals.push(
+        `HTTP ${code} was written by Cloudflare's network, where the probe ran, not by the site: ${EDGE_ERRORS[code]}`
+      );
+      const tls = code === 525 || code === 526;
       return {
         severity: "sev1",
-        category: "http-5xx",
-        headline: `${e.hostname} is returning HTTP ${code} on every probe`,
+        category: tls ? "tls" : "connectivity",
+        headline: `${e.hostname} is unreachable: ${EDGE_ERRORS[code]}`,
         signals,
-        nextSteps: [
-          "Check application logs and error rates for the failing service.",
-          "Look for a recent deploy or config change and consider rolling back.",
-          "Check upstream dependencies (database, cache, third-party APIs)."
-        ]
+        nextSteps: tls
+          ? [
+              `Check the certificate's expiry, hostname and chain (\`openssl s_client -connect ${e.hostname}:443 -servername ${e.hostname}\`).`,
+              "Renew or reinstall the certificate, including intermediates.",
+              "Check that automatic renewal is running."
+            ]
+          : [
+              "Check that the server is running and listening on the port in the URL.",
+              "Check that firewalls allow inbound traffic.",
+              "Test from another network to rule out a routing problem."
+            ]
       };
     }
     return {
-      severity: "sev3",
-      category: "http-4xx",
-      headline: `${e.hostname} answers but returns HTTP ${code}`,
+      severity: "sev1",
+      category: "http-5xx",
+      headline:
+        outcomes.length === 1
+          ? `${e.hostname} is returning HTTP ${code} on every probe`
+          : `${e.hostname} failed every probe (${outcomes.join(", ")})`,
       signals,
       nextSteps: [
-        "A 4xx usually points to the request, not the service: check the path, auth, and WAF or bot rules.",
+        "Check application logs and error rates for the failing service.",
+        "Look for a recent deploy or config change and consider rolling back.",
+        "Check upstream dependencies (database, cache, third-party APIs)."
+      ]
+    };
+  }
+
+  // No probe failed. The server is up, but it may refuse this request.
+  if (rejected.length > 0) {
+    const what = rejected[0].error ?? `HTTP ${rejected[0].status}`;
+    return {
+      severity: "sev3",
+      category: "http-4xx",
+      headline:
+        rejected.length === total
+          ? rejected[0].error
+            ? `${e.hostname} answers, but the check stopped: ${what}`
+            : `${e.hostname} answers but returns ${what}`
+          : `${e.hostname} is up but rejected ${rejected.length} of ${total} probes (${what})`,
+      signals,
+      nextSteps: [
+        "The server is up and rejected the request: check the path, auth, redirects, and WAF or bot rules.",
         "If this endpoint used to return 200, check recent routing or access-policy changes."
       ]
     };
   }
 
-  if (failed.length > 0) {
-    return {
-      severity: "sev2",
-      category: "flapping",
-      headline: `${e.hostname} is flapping: ${failed.length} of ${probes.length} probes failed`,
-      signals,
-      nextSteps: [
-        "Intermittent failures often mean one unhealthy backend behind a load balancer: check per-instance health.",
-        "Check for resource exhaustion (connections, memory, rate limits) on the origin.",
-        "Keep watching the endpoint to measure the failure rate over time."
-      ]
-    };
-  }
-
   // 3. Latency compared with the endpoint's own history.
-  const med = median(probes.map((p) => p.latencyMs));
+  const med = median(good.map((p) => p.latencyMs));
   if (med !== null) signals.push(`Median probe latency ${med} ms`);
   const base = e.baseline;
   if (base?.p50LatencyMs != null && base.checks >= 5) {
@@ -259,7 +305,7 @@ export function triage(e: Evidence): Finding {
   }
 
   return {
-    severity: "sev3",
+    severity: null,
     category: "healthy",
     headline: `${e.hostname} looks healthy from the edge right now`,
     signals,
@@ -275,7 +321,7 @@ export function triage(e: Evidence): Finding {
 export function fallbackReport(e: Evidence, f: Finding): string {
   // The headline is left out on purpose: the UI shows it as the report's title.
   return [
-    `**Severity:** ${f.severity.toUpperCase()} · **Category:** ${f.category}`,
+    `${f.severity ? `**Severity:** ${f.severity.toUpperCase()} · ` : ""}**Category:** ${f.category}`,
     `**Reported symptom:** ${e.symptom}`,
     "",
     "### Evidence",
@@ -290,13 +336,14 @@ export function fallbackReport(e: Evidence, f: Finding): string {
 
 /** A compact JSON view of the evidence. Llama 3.3 has a 24k-token context. */
 export function compactEvidence(e: Evidence) {
+  const answers = (d: DnsResult) => d.answers.slice(0, 15).map((x) => `${x.type} ${untrusted(x.data)} ttl=${x.ttl}`);
   return {
     url: e.url,
     symptom: e.symptom,
     dns: {
-      A: { rcode: e.dns.a.rcode, answers: e.dns.a.answers.map((x) => `${x.type} ${x.data} ttl=${x.ttl}`) },
-      AAAA: { rcode: e.dns.aaaa.rcode, answers: e.dns.aaaa.answers.map((x) => `${x.type} ${x.data} ttl=${x.ttl}`) },
-      CNAME: e.dns.cname.answers.filter((x) => x.type === "CNAME").map((x) => x.data),
+      A: { rcode: e.dns.a.rcode, answers: answers(e.dns.a) },
+      AAAA: { rcode: e.dns.aaaa.rcode, answers: answers(e.dns.aaaa) },
+      CNAME: e.dns.cname.answers.filter((x) => x.type === "CNAME").map((x) => untrusted(x.data)),
       dnssecValidated: e.dns.a.dnssecValidated
     },
     probes: e.probes.map((p) => ({
@@ -306,11 +353,11 @@ export function compactEvidence(e: Evidence) {
       redirects: p.redirects.length,
       ...(p.throttled ? { rateLimited: true, retryAfterSeconds: p.retryAfterSeconds } : {}),
       // Only meaningful when the host is behind Cloudflare; Worker subrequests always carry one.
-      ...(e.trace.proxied ? { cfCacheStatus: p.headers["cf-cache-status"] ?? null } : {}),
+      ...(e.trace.proxied ? { cfCacheStatus: untrusted(p.headers["cf-cache-status"] ?? "none") } : {}),
       error: p.error ?? null
     })),
     cloudflareProxied: e.trace.proxied ?? `unknown: ${e.trace.error ?? "the edge trace failed"}`,
-    traceColo: e.trace.colo,
+    traceColo: e.trace.colo && untrusted(e.trace.colo, 40),
     baseline: e.baseline
   };
 }

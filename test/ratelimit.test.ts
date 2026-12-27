@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { allow, clientIp, ProbeLimitError, RULES } from "../src/server/ratelimit";
+import { allow, clientIp, guardHost, guardModelCall, limitFor, ProbeLimitError, RULES, visitorKey } from "../src/server/ratelimit";
 import { LIMITS } from "../src/shared/types";
 import { limiterNamespace, memoryStorage, newLimiter } from "./helpers";
 
@@ -88,7 +88,8 @@ describe("allow", () => {
 
   it("applies each rule's own limit", async () => {
     const env = { RATE_LIMITER: limiterNamespace().ns } as Env;
-    for (const [rule, { limit }] of Object.entries(RULES) as [keyof typeof RULES, { limit: number }][]) {
+    for (const rule of Object.keys(RULES) as (keyof typeof RULES)[]) {
+      const limit = limitFor(rule);
       const oks = [];
       for (let i = 0; i <= limit; i++) oks.push((await allow(env, rule, "k")).ok);
       expect(oks.filter(Boolean)).toHaveLength(limit);
@@ -117,7 +118,7 @@ describe("allow", () => {
 describe("clientIp", () => {
   it("reads the visitor's IP from cf-connecting-ip", () => {
     const req = new Request("https://app.example/", { headers: { "cf-connecting-ip": "2001:db8::1" } });
-    expect(clientIp(req)).toBe("2001:db8::1");
+    expect(clientIp(req)).toBe("2001:db8:0:0::/64");
   });
   it("falls back to one shared key in local dev", () => {
     expect(clientIp(new Request("https://app.example/"))).toBe("local");
@@ -128,8 +129,51 @@ describe("clientIp", () => {
 describe("ProbeLimitError", () => {
   it("says which host, why, and when to retry", () => {
     const err = new ProbeLimitError("google.com", 12);
-    expect(err.message).toContain(`${LIMITS.probesPerHostPerMinute} checks to google.com`);
+    expect(err.message).toContain(`${limitFor("host")} checks to google.com`);
     expect(err.message).toContain("Try again in 12 s");
     expect(err.host).toBe("google.com");
+  });
+});
+
+describe("visitorKey", () => {
+  it("treats every address in an IPv6 /64 as one visitor", () => {
+    const key = visitorKey("2001:db8:1:2::1");
+    expect(key).toBe("2001:db8:1:2::/64");
+    for (const same of ["2001:db8:1:2:ffff:1:2:3", "2001:0DB8:0001:0002::9"]) expect(visitorKey(same)).toBe(key);
+    expect(visitorKey("2001:db8:1:3::1")).not.toBe(key);
+  });
+  it("keeps IPv4 addresses whole", () => {
+    expect(visitorKey("198.51.100.1")).toBe("198.51.100.1");
+    expect(visitorKey("::ffff:198.51.100.1")).toBe("198.51.100.1");
+  });
+});
+
+describe("guardHost", () => {
+  /** How many different hostnames get through before the limit stops them. */
+  const reach = async (host: (i: number) => string) => {
+    const env = { RATE_LIMITER: limiterNamespace().ns } as Env;
+    for (let i = 0; i < 100; i++) {
+      try {
+        await guardHost(env, host(i));
+      } catch {
+        return i;
+      }
+    }
+    return 100;
+  };
+  it("limits a whole site, so wildcard subdomains don't multiply the budget", async () => {
+    expect(await reach((i) => `a${i}.victim.co.uk`)).toBe(limitFor("site"));
+  });
+  it("doesn't lump together separate sites on a shared platform", async () => {
+    expect(await reach((i) => `user${i}.github.io`)).toBe(100);
+  });
+});
+
+describe("guardModelCall", () => {
+  it("stops everyone once the day's budget is used, whoever used it", async () => {
+    const env = { RATE_LIMITER: limiterNamespace().ns } as Env;
+    for (let i = 0; i < LIMITS.aiCallsPerDay; i++) await guardModelCall(env, `v${i}`);
+    await expect(guardModelCall(env, "new")).rejects.toThrow(/budget for the day/);
+    await expect(guardModelCall(env, null)).rejects.toThrow(/budget for the day/);
   });
 });

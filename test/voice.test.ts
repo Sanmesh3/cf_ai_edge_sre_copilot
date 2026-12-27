@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  appendTranscript,
   MAX_MS,
   micError,
   NO_SPEECH_MS,
@@ -78,5 +79,12 @@ describe("micError", () => {
   it("falls back to the browser's own message", () => {
     expect(micError(new Error("boom"))).toBe("Couldn't start the microphone: boom");
     expect(micError("weird")).toBe("Couldn't start the microphone.");
+  });
+});
+
+describe("appendTranscript", () => {
+  it("keeps what the user already typed", () => {
+    expect(appendTranscript("", "is it up")).toBe("is it up");
+    expect(appendTranscript("check example.com ", "is it up")).toBe("check example.com is it up");
   });
 });

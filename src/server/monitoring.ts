@@ -4,12 +4,14 @@
 // unit test. The agent and the RateLimiter Durable Object only wire them up.
 
 import { LIMITS, type Incident, type Monitor, type MonitorStatus } from "../shared/types";
-import type { HttpCheckResult } from "./diagnostics";
+import { EDGE_ERRORS, type HttpCheckResult } from "./diagnostics";
 import { normalizeTarget } from "./validate";
 
 export const SLOW_MS = 2000;
 /** Lets a monitor run when the minute alarm fires slightly early. */
 export const DUE_TOLERANCE_MS = 15_000;
+/** Failures closer together than this are the same blip and count once. */
+export const MIN_FAILURE_GAP_MS = 30_000;
 
 /**
  * Whether a check result means the host is down: no HTTP response, or a
@@ -56,15 +58,21 @@ export type MonitorEvent =
   /** The server is up but started rejecting the request (a 4xx, or a redirect we won't follow). */
   | { kind: "rejected"; reason: string }
   /** Was past the failure threshold and now answers again. */
-  | { kind: "recovered"; downSince: number | null };
+  | { kind: "recovered"; downSince: number | null; upAt: number };
 
 /**
  * A monitor's state after one check, and the event it triggers, if any.
- * A rate-limited check leaves the failure count alone: it proves the host is
- * up but measured nothing, so it is neither a failure nor a recovery.
+ *
+ * A rate-limited check proves the host is up but measured nothing. It breaks a
+ * run of failures, and it ends the downtime of an outage, but the outage stays
+ * open until a check gets a normal answer.
  */
 export function applyCheck(monitor: Monitor, r: HttpCheckResult): { monitor: Monitor; event: MonitorEvent | null } {
+  // Two checks can overlap. The older one says nothing new.
+  if (monitor.lastCheckedAt !== null && r.checkedAt < monitor.lastCheckedAt) return { monitor, event: null };
+
   const status = classify(r);
+  const wasDown = monitor.consecutiveFailures >= LIMITS.failuresBeforeIncident;
   const seen = {
     lastCheckedAt: r.checkedAt,
     lastStatus: status,
@@ -77,28 +85,46 @@ export function applyCheck(monitor: Monitor, r: HttpCheckResult): { monitor: Mon
     const streak = (monitor.limitedStreak ?? 0) + 1;
     const waitMs = backoffMs(monitor.intervalMinutes, streak, r.retryAfterSeconds);
     return {
-      monitor: { ...monitor, ...seen, lastError: null, limitedStreak: streak, backoffUntil: r.checkedAt + waitMs },
+      monitor: {
+        ...monitor,
+        ...seen,
+        lastError: null,
+        limitedStreak: streak,
+        backoffUntil: r.checkedAt + waitMs,
+        investigationPending: false,
+        ...(wasDown
+          ? { answeredAt: monitor.answeredAt ?? r.checkedAt }
+          : { consecutiveFailures: 0, downSince: null, lastFailureAt: null })
+      },
       event: streak === 1 ? { kind: "rate-limited", waitMs } : null
     };
   }
 
-  const failures = status === "down" ? monitor.consecutiveFailures + 1 : 0;
-  const wasDown = monitor.consecutiveFailures >= LIMITS.failuresBeforeIncident;
+  const down = status === "down";
+  // Failing again after it had answered is a new outage, not more of the last one.
+  const continues = !monitor.answeredAt;
+  const before = continues ? monitor.consecutiveFailures : 0;
+  const sameBlip =
+    before > 0 && monitor.lastFailureAt != null && r.checkedAt - monitor.lastFailureAt < MIN_FAILURE_GAP_MS;
+  const failures = !down ? 0 : sameBlip ? before : before + 1;
   const next: Monitor = {
     ...monitor,
     ...seen,
     lastError: r.error ?? null,
     consecutiveFailures: failures,
-    downSince: status === "down" ? (monitor.downSince ?? r.checkedAt) : null,
-    investigationPending: status === "down" ? (monitor.investigationPending ?? false) : false,
+    downSince: down ? ((continues ? monitor.downSince : null) ?? r.checkedAt) : null,
+    lastFailureAt: !down ? null : sameBlip ? monitor.lastFailureAt : r.checkedAt,
+    answeredAt: null,
+    investigationPending: down ? (monitor.investigationPending ?? false) : false,
     limitedStreak: 0,
     backoffUntil: null
   };
-  if (failures === LIMITS.failuresBeforeIncident) {
+  if (failures === LIMITS.failuresBeforeIncident && !sameBlip) {
     return { monitor: next, event: { kind: "down", failures, reason: r.error ?? `HTTP ${r.status}` } };
   }
-  if (wasDown && status !== "down") {
-    return { monitor: next, event: { kind: "recovered", downSince: monitor.downSince ?? null } };
+  if (wasDown && !down) {
+    const upAt = monitor.answeredAt ?? r.checkedAt;
+    return { monitor: next, event: { kind: "recovered", downSince: monitor.downSince ?? null, upAt } };
   }
   // Warn once when an endpoint starts returning a 4xx, not on every check.
   const rejectedBefore =
@@ -114,16 +140,24 @@ export function applyCheck(monitor: Monitor, r: HttpCheckResult): { monitor: Mon
  * - "covered": an incident opened during this outage already handles it.
  * - "wait": an investigation from before the outage is still running for this
  *   URL. It may have seen a healthy host, so decide once it finishes.
+ * - "cooldown": a monitor already had this URL investigated a short while ago.
+ * - "failed": the investigations of this outage failed too often to try again.
  * - "start": nothing covers it. Older incidents that nobody closed don't count.
  */
 export function outageAction(
   incidents: Incident[],
   url: string,
-  downSince: number
-): "covered" | "wait" | "start" {
-  const same = incidents.filter((i) => i.url === url && i.status !== "failed");
-  if (same.some((i) => i.openedAt >= downSince)) return "covered";
-  return same.some((i) => i.status === "investigating") ? "wait" : "start";
+  downSince: number,
+  now: number
+): "covered" | "wait" | "cooldown" | "failed" | "start" {
+  const same = incidents.filter((i) => i.url === url);
+  const good = same.filter((i) => i.status !== "failed");
+  if (good.some((i) => i.openedAt >= downSince)) return "covered";
+  if (good.some((i) => i.status === "investigating")) return "wait";
+  const recent = now - LIMITS.investigationCooldownMinutes * 60_000;
+  if (good.some((i) => i.source === "monitor" && i.openedAt > recent)) return "cooldown";
+  const failed = same.filter((i) => i.status === "failed" && i.openedAt >= downSince);
+  return failed.length >= LIMITS.maxInvestigationAttempts ? "failed" : "start";
 }
 
 /**
@@ -196,6 +230,9 @@ export function verdict(r: HttpCheckResult): string {
   }
   if (r.status === null) return `DOWN. No HTTP response: ${r.error ?? "connection failed"}.`;
   if (r.error) return `REACHABLE, but the check stopped: ${r.error}`;
+  if (EDGE_ERRORS[r.status]) {
+    return `DOWN. Cloudflare's network got no valid answer: ${EDGE_ERRORS[r.status]} (reported as HTTP ${r.status}).`;
+  }
   if (r.status >= 500) return `DOWN. The server answered with HTTP ${r.status}, a server error.`;
   return `REACHABLE, but this URL returned HTTP ${r.status}. The server is up and rejected the request (path, auth or access rules).`;
 }

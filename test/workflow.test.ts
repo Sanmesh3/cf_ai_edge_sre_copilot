@@ -3,9 +3,8 @@
 
 import { generateText } from "ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { guardHost } from "../src/server/ratelimit";
-import { IncidentWorkflow } from "../src/server/workflow";
-import { LIMITS } from "../src/shared/types";
+import { guardHost, limitFor } from "../src/server/ratelimit";
+import { IncidentWorkflow, REPORT_TIMEOUT_MS } from "../src/server/workflow";
 import { limiterNamespace } from "./helpers";
 
 vi.mock("agents/workflows", () => ({
@@ -23,6 +22,9 @@ const REPORT = "## Summary\n" + "The endpoint was checked from the edge. ".repea
 
 interface Site {
   rcode?: number;
+  /** The resolver's rcode for the nth round of lookups, counting from 0. */
+  rcodeAt?: (round: number) => number;
+  baseline?: () => Promise<unknown>;
   http?: () => Response;
   trace?: () => Response;
 }
@@ -30,10 +32,12 @@ interface Site {
 /** Runs one investigation. Returns the saved report, the steps, and the requests sent to the site. */
 async function investigate(site: Site, env = { RATE_LIMITER: limiterNamespace().ns } as unknown as Env) {
   const requests: string[] = [];
+  let lookups = 0;
   vi.stubGlobal("fetch", async (url: string) => {
     if (url.startsWith("https://cloudflare-dns.com/")) {
-      const Answer = site.rcode ? [] : [{ name: HOST, type: 1, TTL: 60, data: "192.0.2.1" }];
-      return Response.json({ Status: site.rcode ?? 0, Answer });
+      const rcode = site.rcodeAt?.(Math.floor(lookups++ / 3)) ?? site.rcode ?? 0; // A, AAAA and CNAME per round
+      const Answer = rcode ? [] : [{ name: HOST, type: 1, TTL: 60, data: "192.0.2.1" }];
+      return Response.json({ Status: rcode, Answer });
     }
     requests.push(url);
     if (url.endsWith("/cdn-cgi/trace")) return (site.trace ?? (() => new Response("", { status: 404 })))();
@@ -43,9 +47,9 @@ async function investigate(site: Site, env = { RATE_LIMITER: limiterNamespace().
   const completeInvestigation = vi.fn();
   const steps: string[] = [];
   const step = {
-    do: async (name: string, a: unknown, b?: unknown) => {
+    do: async (name: string, a: unknown, b?: () => Promise<unknown>) => {
       steps.push(name);
-      return ((b ?? a) as () => Promise<unknown>)();
+      return (typeof b === "function" ? b : (a as () => Promise<unknown>))();
     },
     sleep: async () => {},
     reportComplete: async () => {}
@@ -53,7 +57,7 @@ async function investigate(site: Site, env = { RATE_LIMITER: limiterNamespace().
   const workflow = new (IncidentWorkflow as unknown as new () => IncidentWorkflow)();
   Object.assign(workflow, {
     env,
-    agent: { completeInvestigation, getCheckSummary: async () => ({ checks: 0 }) }
+    agent: { completeInvestigation, getCheckSummary: site.baseline ?? (async () => ({ checks: 0 })) }
   });
   const payload = { incidentId: "INC-1", url: `https://${HOST}/`, symptom: "it is down" };
   await workflow.run({ payload } as never, step as never);
@@ -89,12 +93,12 @@ describe("IncidentWorkflow", () => {
   it("stops probing after the first 429", async () => {
     const { saved, steps } = await investigate({ http: () => new Response("", { status: 429 }) });
     expect(steps.filter((s) => s.startsWith("http probe"))).toHaveLength(1);
-    expect(saved).toMatchObject({ severity: "sev3", category: "rate-limited" });
+    expect(saved).toMatchObject({ severity: null, category: "rate-limited" });
   });
 
   it("sends nothing and says so when the per-host limit is used up", async () => {
     const env = { RATE_LIMITER: limiterNamespace().ns } as unknown as Env;
-    for (let i = 0; i < LIMITS.probesPerHostPerMinute; i++) await guardHost(env, HOST);
+    for (let i = 0; i < limitFor("host"); i++) await guardHost(env, HOST);
     const { saved, requests } = await investigate({}, env);
     expect(requests).toEqual([]);
     expect(saved.category).toBe("inconclusive");
@@ -114,5 +118,35 @@ describe("IncidentWorkflow", () => {
     const { saved } = await investigate({});
     expect(saved).toMatchObject({ category: "healthy", generatedBy: "rules" });
     expect(saved.reportMarkdown).toContain("rule-based triage");
+  });
+
+  it("asks DNS again after a resolver hiccup instead of reporting an outage", async () => {
+    const { saved, steps } = await investigate({ rcodeAt: (round) => (round === 0 ? 2 : 0) });
+    expect(steps.filter((s) => s.startsWith("resolve dns"))).toHaveLength(2);
+    expect(saved).toMatchObject({ severity: null, category: "healthy" });
+  });
+
+  it("reports SERVFAIL once every attempt has failed", async () => {
+    const { saved, steps, requests } = await investigate({ rcode: 2 });
+    expect(steps.filter((s) => s.startsWith("resolve dns"))).toHaveLength(3);
+    expect(requests).toEqual([]);
+    expect(saved).toMatchObject({ severity: "sev1", category: "dns" });
+  });
+
+  it("still writes a report when the model never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(generateText).mockImplementation(() => new Promise(() => {}));
+      const run = investigate({});
+      await vi.advanceTimersByTimeAsync(REPORT_TIMEOUT_MS);
+      expect((await run).saved).toMatchObject({ generatedBy: "rules" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("carries on without the baseline if it can't be read", async () => {
+    const { saved } = await investigate({ baseline: () => Promise.reject(new Error("agent restarting")) });
+    expect(saved).toMatchObject({ category: "healthy", generatedBy: "llm" });
   });
 });

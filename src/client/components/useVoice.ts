@@ -17,6 +17,9 @@ export function useVoice(onText: (text: string) => void) {
   const cbRef = useRef(onText);
   cbRef.current = onText;
   const stopRef = useRef<(() => void) | null>(null);
+  // Set before the permission prompt, so a second click can't start a second recorder.
+  const startingRef = useRef(false);
+  const unmounted = useRef(false);
 
   const supported =
     typeof window !== "undefined" &&
@@ -26,7 +29,8 @@ export function useVoice(onText: (text: string) => void) {
   const stop = useCallback(() => stopRef.current?.(), []);
 
   const start = useCallback(async () => {
-    if (stopRef.current) return;
+    if (stopRef.current || startingRef.current) return;
+    startingRef.current = true;
     setError(null);
     let stream: MediaStream;
     try {
@@ -35,6 +39,13 @@ export function useVoice(onText: (text: string) => void) {
       });
     } catch (err) {
       setError(micError(err));
+      return;
+    } finally {
+      startingRef.current = false;
+    }
+    // The session was closed while the prompt was open. Release the microphone.
+    if (unmounted.current) {
+      stream.getTracks().forEach((t) => t.stop());
       return;
     }
 
@@ -74,6 +85,7 @@ export function useVoice(onText: (text: string) => void) {
       stream.getTracks().forEach((t) => t.stop());
       void audioCtx.close();
       stopRef.current = null;
+      if (unmounted.current) return; // nowhere to send it
 
       if (!heardSpeech) {
         setState("idle");
@@ -92,7 +104,7 @@ export function useVoice(onText: (text: string) => void) {
         const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
         if (!res.ok) throw new Error(data.error ?? `Transcription failed (HTTP ${res.status}).`);
         if (!data.text) throw new Error("Couldn't make out any words. Try again a little closer to the mic.");
-        cbRef.current(data.text);
+        if (!unmounted.current) cbRef.current(data.text);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -105,7 +117,13 @@ export function useVoice(onText: (text: string) => void) {
     setState("recording");
   }, []);
 
-  useEffect(() => () => stopRef.current?.(), []);
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+      stopRef.current?.();
+    };
+  }, []);
 
   return { supported, state, error, start, stop };
 }

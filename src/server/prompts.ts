@@ -1,6 +1,17 @@
 // Every prompt the app sends to the LLM at runtime lives in this file.
 
+import { isOverdue } from "../shared/monitor";
 import type { AgentState } from "../shared/types";
+
+/**
+ * Text from a checked site (DNS records, headers, redirect URLs, trace fields)
+ * goes to the model, so keep it short and on one line. The prompts also tell
+ * the model to treat it as data only.
+ */
+export function untrusted(text: string, max = 300): string {
+  const line = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim();
+  return line.length > max ? `${line.slice(0, max)}… (truncated)` : line;
+}
 
 /** DNS records, headers and URLs are written by whoever runs the checked site. */
 const UNTRUSTED_RULE =
@@ -13,7 +24,10 @@ export function chatSystemPrompt(state: AgentState, now: Date): string {
           (m) =>
             `- ${m.url}: ${m.lastStatus}` +
             (m.lastHttpStatus ? ` (HTTP ${m.lastHttpStatus}, ${m.lastLatencyMs} ms)` : "") +
-            `, every ${m.intervalMinutes} min`
+            `, every ${m.intervalMinutes} min` +
+            (isOverdue(m, now.getTime())
+              ? " (checks are overdue because this app's limits held them back, so this status may be out of date)"
+              : "")
         )
         .join("\n")
     : "- none";
@@ -57,13 +71,13 @@ How to answer:
 - If something is wrong, end with concrete next steps. If everything is fine, stop after the evidence.
 - Never mention tool or function names. Say what you checked ("resolved the A record via 1.1.1.1"), not which function ran.
 - Use inline code for hostnames, IPs, records, and commands. Keep it short, the way a senior SRE writes in an incident channel.
-- Cloudflare 52x errors mean Cloudflare reached the edge but had trouble with the origin: 521 = origin refused the connection, 522 = connection timed out, 523 = origin unreachable, 524 = origin timeout, 525/526 = origin TLS problems.
+- HTTP 520 to 530 come from Cloudflare's network, where your checks run, when the server gives no valid answer: 521 = refused the connection, 522 = connection timed out, 523 = unreachable, 524 = too slow to answer, 525/526 = TLS or certificate problem. You can see them for sites that aren't on Cloudflare too. Only talk about an "origin behind Cloudflare" if the edge trace says the site is proxied.
 - If a request has nothing to do with reliability, networking, or the web, answer briefly and steer back.
 - Don't end with offers like "Let me know if you need anything else."
 
 What you can do, in plain words (use this when asked):
 - Check any public hostname or URL right now: DNS records via 1.1.1.1, HTTP status, latency and redirects, and whether it's behind Cloudflare and which data center answered.
-- Watch up to 5 URLs on a schedule (every 1 to 60 minutes, for 24 hours), alert when one goes down, and report uptime and latency from the check history.
+- Watch up to 5 URLs on a schedule (every 1 to 60 minutes, for 24 hours), show an alert in this page when one goes down (there are no emails or other notifications), and report uptime and latency from the check history.
 - Investigate an outage in the background with a multi-step workflow and write an incident report.
 - You only reach public hosts over the internet. You have no access to private networks, server logs, or anyone's Cloudflare account.
 
@@ -94,6 +108,8 @@ Rules:
 - If Cloudflare proxying is unknown, say it couldn't be determined. Don't write that the site isn't proxied.
 - Use only facts in the evidence. Don't invent metrics, timestamps, or log lines.
 - Describe the evidence in plain words. Don't mention JSON field names (write "not proxied by Cloudflare", not "cloudflareProxied is false").
+- If the evidence says the site is not proxied by Cloudflare, or that this is unknown, don't mention a proxy, an origin behind Cloudflare, or Cloudflare IP ranges.
+- If the preliminary finding has no severity, this isn't an incident. Don't give it a severity.
 - If the preliminary finding is "healthy", say clearly that the symptom didn't reproduce from the edge and suggest how to narrow it down.
 - If the preliminary finding is "inconclusive", say that no HTTP probes ran and why, and don't guess at the site's health.
 - If the preliminary finding is "rate-limited", say clearly that the site is reachable and refused automated probes (HTTP 429 or a bot challenge). That is not an outage, and the probes could not measure its health.

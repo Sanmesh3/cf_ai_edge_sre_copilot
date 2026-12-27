@@ -5,6 +5,8 @@
 // credentials in URLs, and no IP literals (Workers refuse direct-IP fetches
 // anyway, and blocking them here gives a clearer error).
 
+import { LIMITS } from "../shared/types";
+
 export type TargetResult =
   | { ok: true; url: URL }
   | { ok: false; reason: string };
@@ -85,12 +87,19 @@ export function normalizeTarget(input: string): TargetResult {
   return { ok: true, url };
 }
 
-/** Pulls a hostname out of either a bare hostname or a URL. */
-export function hostnameFrom(input: string): HostnameResult {
-  const trimmed = input.trim();
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || trimmed.includes("/")) {
-    const target = normalizeTarget(trimmed);
-    return target.ok ? { ok: true, hostname: target.url.hostname } : target;
+/** normalizeTarget for a URL someone typed: these are stored and shown to the model, so cap the length. */
+export function userTarget(input: string): TargetResult {
+  if (input.trim().length > LIMITS.maxUrlChars) {
+    return { ok: false, reason: `That URL is longer than ${LIMITS.maxUrlChars} characters.` };
   }
-  return checkHostname(trimmed);
+  return normalizeTarget(input);
+}
+
+/**
+ * Pulls a hostname out of either a bare hostname or a URL. Both go through the
+ * URL parser, which expands IP shorthand such as "127.1" so it gets refused.
+ */
+export function hostnameFrom(input: string): HostnameResult {
+  const target = userTarget(input);
+  return target.ok ? checkHostname(target.url.hostname) : target;
 }

@@ -100,10 +100,10 @@ describe("applyCheck", () => {
     });
   }
 
-  it("doesn't count a 429 as a failure, and warns once", () => {
+  it("doesn't count a 429 as a failure, and lets it break a run of failures", () => {
     const [out] = run(monitor({ consecutiveFailures: 1 }), [result(429)]);
     expect(out.monitor.lastStatus).toBe("limited");
-    expect(out.monitor.consecutiveFailures).toBe(1);
+    expect(out.monitor.consecutiveFailures).toBe(0);
     expect(out.monitor.lastError).toBeNull();
     expect(out.event).toEqual({ kind: "rate-limited", waitMs: 10 * min });
     expect(out.monitor.backoffUntil).toBe(10 * min);
@@ -146,7 +146,7 @@ describe("applyCheck", () => {
 
   it("reports a recovery when a down host answers again", () => {
     const [out] = run(monitor({ consecutiveFailures: 2, downSince: 5 }), [result(200)]);
-    expect(out.event).toEqual({ kind: "recovered", downSince: 5 });
+    expect(out.event).toEqual({ kind: "recovered", downSince: 5, upAt: 0 });
     expect(out.monitor.downSince).toBeNull();
     expect(out.monitor.consecutiveFailures).toBe(0);
   });
@@ -156,6 +156,23 @@ describe("applyCheck", () => {
     expect(outs[0].event?.kind).toBe("rate-limited");
     expect(outs[0].monitor.consecutiveFailures).toBe(2);
     expect(outs[1].event).toMatchObject({ kind: "recovered" });
+  });
+
+  it("doesn't join failures hours apart into one outage when 429s came between them", () => {
+    const outs = run(monitor(), [result(503), result(429), result(429), result(503)]);
+    expect(outs[3].event).toBeNull();
+    expect(outs[3].monitor).toMatchObject({ consecutiveFailures: 1, downSince: 3 * min });
+  });
+
+  it("starts a new outage when a host answers with a 429 and then fails again", () => {
+    const outs = run(monitor(), [result(503), result(503), result(429), result(503), result(503)]);
+    expect(outs.map((o) => o.event?.kind ?? null)).toEqual([null, "down", "rate-limited", null, "down"]);
+    expect(outs[4].monitor.downSince).toBe(3 * min);
+  });
+
+  it("ignores a result older than the last one", () => {
+    const m = monitor({ lastCheckedAt: 5000, lastStatus: "up" });
+    expect(applyCheck(m, result(null, { checkedAt: 4000 }))).toEqual({ monitor: m, event: null });
   });
 
   it("marks slow answers degraded, not failed", () => {
