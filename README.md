@@ -14,7 +14,7 @@ Ask about any host by typing or speaking. It checks DNS and HTTP from Cloudflare
 <img src="https://img.shields.io/badge/Cloudflare-Workflows-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workflows" />
 <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 <img src="https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB" alt="React 19" />
-<img src="https://img.shields.io/badge/tests-220_passing-2EA44F?logo=vitest&logoColor=white" alt="220 tests passing" />
+<img src="https://img.shields.io/badge/tests-222_passing-2EA44F?logo=vitest&logoColor=white" alt="222 tests passing" />
 
 [What it does](#what-it-does) · [How it works](#how-it-works) · [Rate limiting](#rate-limiting) · [Run it locally](#run-it-locally) · [Design notes](#design-notes)
 
@@ -233,7 +233,7 @@ To try it without `wrangler login`, run `OFFLINE=1 npm run dev`. It still needs 
 
 | Command | What it does |
 | --- | --- |
-| `npm test` | 220 unit tests |
+| `npm test` | 222 unit tests |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run deploy` | `vite build && wrangler deploy` to your own account |
 

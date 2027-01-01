@@ -14,7 +14,6 @@ import {
   convertToModelMessages,
   createUIMessageStream,
   createUIMessageStreamResponse,
-  pruneMessages,
   stepCountIs,
   streamText,
   wrapLanguageModel
@@ -30,7 +29,7 @@ import {
 } from "../shared/types";
 import { edgeTrace, httpCheck, type HttpCheckResult, type TraceResult } from "./diagnostics";
 import { applyCheck, findMonitors, isDue, namesOtherHost, outageAction, RecentResults } from "./monitoring";
-import { fitContext } from "./context";
+import { fitContext, pruneOldToolResults } from "./context";
 import { chatSystemPrompt } from "./prompts";
 import {
   allow,
@@ -209,10 +208,7 @@ export class SreAgent extends AIChatAgent<Env, AgentState> {
         middleware: llamaToolCalls
       }),
       system: chatSystemPrompt(this.state, new Date()),
-      messages: pruneMessages({
-        messages: await convertToModelMessages(recent),
-        toolCalls: "before-last-2-messages"
-      }),
+      messages: pruneOldToolResults(await convertToModelMessages(recent)),
       tools: createTools(this),
       temperature: 0.2,
       stopWhen: stepCountIs(6),
